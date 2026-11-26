@@ -31,6 +31,9 @@
 // Return keeps the line's indentation. ⌘S saves (main.s). Before unsaved
 // edits would be lost (another file, closing the tab, quitting) it asks.
 // When the file changes on disk and has no unsaved edits, it's read again.
+// A Markdown file can be shown rendered instead (Preview, ⇧⌘V), with the
+// renderer of main.s's Source Control preview; Preview stays on for the
+// next Markdown file, like there.
 
         .include "macros.inc"
         .include "theme.inc"
@@ -60,7 +63,11 @@
 .equ X_UNDO,   168      // NSUndoManager of the editor
 .equ X_RAW,    176      // buf: the file's bytes, as last read or saved
 .equ X_LINES,  200      // buf: u32 UTF-16 offsets where lines start
-.equ X_SIZE,   224
+.equ X_PREVIEW, 224     // 1: Markdown files show rendered (the Preview button)
+.equ X_PBTN,   232      // the Preview button (shown for Markdown files)
+.equ X_PTV,    240      // the rendered page: an NSTextView
+.equ X_PSCROLL, 248     // its scroll view (in the editor's place)
+.equ X_SIZE,   256
 
 .equ HDR_H,     36      // header row above the tree
 .equ ED_TOP,    44      // path label + separator above the editor
@@ -174,6 +181,7 @@ _ex_class:
         METHOD  "exRefresh:", _m_ex_refresh, "v@:@"
         METHOD  "exCollapse:", _m_ex_collapse, "v@:@"
         METHOD  "exHighlight:", _m_ex_highlight, "v@:@"
+        METHOD  "exTogglePreview:", _m_ex_toggle_preview, "v@:@"
         METHOD  "textDidChange:", _m_ex_text_changed, "v@:@"
         METHOD  "textViewDidChangeSelection:", _m_ex_sel_moved, "v@:@"
         METHOD  "undoManagerForTextView:", _m_ex_undo, "@@:@"
@@ -590,7 +598,7 @@ _ex_build_editor:
         ldp     d2, d3, [sp]
         FLOAT   d4, 32
         fsub    d1, d3, d4
-        FLOAT   d4, 28
+        FLOAT   d4, 138                         // (room for Preview)
         fsub    d2, d2, d4
         FLOAT   d0, 14
         FLOAT   d3, 20
@@ -751,6 +759,73 @@ _ex_build_editor:
         EXTERN  x4, _NSViewBoundsDidChangeNotification
         mov     x5, x25
         MSG     "addObserver:selector:name:object:"
+        ldp     d2, d3, [sp]
+        FLOAT   d4, ED_TOP
+        fsub    d3, d3, d4
+        movi    d0, #0
+        movi    d1, #0
+        mov     x0, x22
+        mov     x1, x21
+        mov     x2, #18
+        bl      _place
+
+        NSSTR   x2, "Preview"                   // Markdown: rendered or not
+        mov     x3, x19
+        SEL     x4, "exTogglePreview:"
+        CLS     x0, NSButton
+        MSG     "buttonWithTitle:target:action:"
+        mov     x22, x0
+        str     x22, [x20, #X_PBTN]
+        mov     x2, #1                          // NSButtonTypePushOnPushOff
+        MSG     "setButtonType:"
+        mov     x0, x22
+        mov     x2, #1
+        MSG     "setHidden:"
+        USTR    "Show the Markdown rendered (⇧⌘V)"
+        mov     x2, x0
+        mov     x0, x22
+        MSG     "setToolTip:"
+        ldp     d2, d3, [sp]
+        FLOAT   d4, 110
+        fsub    d0, d2, d4
+        FLOAT   d4, 37
+        fsub    d1, d3, d4
+        FLOAT   d2, 100
+        FLOAT   d3, 30
+        mov     x0, x22
+        mov     x1, x21
+        mov     x2, #9
+        bl      _place
+
+        CLS     x0, NSTextView                  // the rendered page, in the
+        MSG     "scrollableTextView"            // editor's place when shown
+        mov     x22, x0
+        str     x22, [x20, #X_PSCROLL]
+        MSG     "documentView"
+        mov     x23, x0
+        str     x23, [x20, #X_PTV]
+        MSG     "layoutManager"                 // TextKit 1 (tables are NSTextBlocks)
+        mov     x0, x23
+        mov     x2, #0
+        MSG     "setEditable:"
+        mov     x0, x23
+        mov     x2, #1
+        MSG     "setSelectable:"
+        mov     x0, x23
+        mov     x2, #1
+        MSG     "setUsesFindBar:"
+        mov     x0, x23
+        mov     x2, #1
+        MSG     "setIncrementalSearchingEnabled:"
+        mov     x0, x23
+        SIZE    8, 10
+        MSG     "setTextContainerInset:"
+        mov     x0, x22
+        mov     x2, #0
+        MSG     "setBorderType:"
+        mov     x0, x22
+        mov     x2, #1
+        MSG     "setHidden:"
         ldp     d2, d3, [sp]
         FLOAT   d4, ED_TOP
         fsub    d3, d3, d4
@@ -1968,7 +2043,167 @@ _ex_message:
         bl      _ex_highlight                   // (removes the colors)
         ldr     x0, [x19, #X_UNDO]
         MSG     "removeAllActions"
+        mov     x0, x19                         // no Preview for a note
+        mov     x1, #0
+        bl      _ex_md_update
         LEAVE
+
+// ex_md_update(fields, u64 keep_place)     the Preview button (Markdown files
+// only), and the rendered page in the editor's place while it's on.
+// keep_place: the same file again, so the page stays scrolled where it was.
+        .p2align 2
+_ex_md_update:
+        ENTER
+        mov     x19, x0
+        mov     x22, x1
+        mov     x20, #0                         // Markdown, as text?
+        ldr     x9, [x19, #X_TEXT]
+        cbz     x9, 1f
+        ldr     x0, [x19, #X_FILE]
+        MSG     "UTF8String"
+        bl      _is_markdown
+        mov     x20, x0
+1:      eor     x2, x20, #1
+        ldr     x0, [x19, #X_PBTN]
+        MSG     "setHidden:"
+        ldr     x2, [x19, #X_PREVIEW]
+        ldr     x0, [x19, #X_PBTN]
+        MSG     "setState:"
+        ldr     x9, [x19, #X_PREVIEW]
+        and     x21, x9, x20                    // 1: the page instead of the editor
+        mov     x2, x21
+        ldr     x0, [x19, #X_SCROLL]
+        MSG     "setHidden:"
+        eor     x2, x21, #1
+        ldr     x0, [x19, #X_PSCROLL]
+        MSG     "setHidden:"
+        cbz     x21, 9f
+        mov     x0, x19
+        mov     x1, x22
+        bl      _ex_md_render
+9:      LEAVE
+
+// ex_md_render(fields, u64 keep_place)     the editor's text (saved or not),
+// rendered into the page
+        .p2align 2
+_ex_md_render:
+        ENTER   32
+        mov     x19, x0
+        mov     x22, x1
+        ldr     x0, [x19, #X_PSCROLL]
+        MSG     "contentView"
+        mov     x23, x0
+        MSG     "bounds"
+        stp     d0, d1, [sp]
+        ldr     x0, [x19, #X_TV]
+        MSG     "string"
+        MSG     "UTF8String"
+        cbz     x0, 9f
+        mov     x20, x0
+        bl      _strlen
+        mov     x21, x0
+        ldr     x0, [x19, #X_ROOT]              // relative links: from the file
+        ldr     x2, [x19, #X_FILE]
+        MSG     "stringByAppendingPathComponent:"
+        mov     x2, x0
+        mov     x0, x20
+        mov     x1, x21
+        bl      _md_attributed
+        mov     x20, x0
+        ldr     x0, [x19, #X_PTV]
+        MSG     "textStorage"
+        mov     x2, x20
+        MSG     "setAttributedString:"
+        cbz     x22, 1f
+        ldp     d0, d1, [sp]                    // where it was
+        mov     x0, x23
+        MSG     "scrollToPoint:"
+        ldr     x0, [x19, #X_PSCROLL]
+        mov     x2, x23
+        MSG     "reflectScrolledClipView:"
+        b       9f
+1:      ldr     x0, [x19, #X_PTV]               // a new file: from the top
+        mov     x2, #0
+        mov     x3, #0
+        MSG     "scrollRangeToVisible:"
+9:      LEAVE
+
+// u64 ex_toggle_preview(explorer)     ⇧⌘V: Preview on / off; 0 if the open
+// file isn't Markdown
+        .globl  _ex_toggle_preview
+        .p2align 2
+_ex_toggle_preview:
+        ENTER
+        cbz     x0, 8f
+        bl      _object_getIndexedIvars
+        mov     x19, x0
+        ldr     x0, [x19, #X_PBTN]
+        MSG     "isHidden"
+        tst     w0, #0xff
+        b.ne    8f
+        mov     x0, x19
+        bl      _ex_preview_flip
+        mov     x0, #1
+        LEAVE
+8:      mov     x0, #0
+        LEAVE
+
+// - exTogglePreview:      the Preview button
+        .p2align 2
+_m_ex_toggle_preview:
+        ENTER
+        bl      _object_getIndexedIvars
+        bl      _ex_preview_flip
+        LEAVE
+
+// ex_preview_flip(fields)     Preview on <-> off; typing goes to what's shown
+        .p2align 2
+_ex_preview_flip:
+        ENTER
+        mov     x19, x0
+        ldr     x9, [x19, #X_PREVIEW]
+        eor     x9, x9, #1
+        str     x9, [x19, #X_PREVIEW]
+        mov     x0, x19
+        mov     x1, #0
+        bl      _ex_md_update
+        ldr     x20, [x19, #X_TV]
+        ldr     x9, [x19, #X_PREVIEW]
+        cbz     x9, 1f
+        ldr     x20, [x19, #X_PTV]
+1:      mov     x0, x20
+        MSG     "window"
+        mov     x2, x20
+        MSG     "makeFirstResponder:"
+        LEAVE
+
+// ex_appearance_all()     light / dark changed: the shown pages again (their
+// colors are baked into the HTML)
+        .globl  _ex_appearance_all
+        .p2align 2
+_ex_appearance_all:
+        ENTER
+        LOAD    x0, g_ex_all
+        MSG     "count"
+        mov     x20, x0
+        mov     x21, #0
+1:      cmp     x21, x20
+        b.hs    9f
+        LOAD    x0, g_ex_all
+        mov     x2, x21
+        MSG     "objectAtIndex:"
+        add     x21, x21, #1
+        bl      _object_getIndexedIvars
+        mov     x19, x0
+        ldr     x0, [x19, #X_PSCROLL]
+        MSG     "isHidden"
+        tst     w0, #0xff
+        b.ne    1b
+        mov     x0, x19
+        mov     x1, #1
+        bl      _ex_md_render
+        b       1b
+9:      LEAVE
 
 // ex_title(fields)      the path above the editor; "●" = unsaved edits
         .p2align 2
@@ -1997,7 +2232,14 @@ _ex_load:
         ENTER   16
         mov     x19, x0
         mov     x20, x1
-        mov     x0, x20
+        str     xzr, [sp]                       // 1: the same file again (read again
+        ldr     x0, [x19, #X_FILE]              // after a change on disk)
+        cbz     x0, 0f
+        mov     x2, x20
+        MSG     "isEqualToString:"
+        and     x0, x0, #1
+        str     x0, [sp]
+0:      mov     x0, x20
         MSG     "retain"
         ldr     x9, [x19, #X_FILE]              // the open file now (even if it
         str     x0, [x19, #X_FILE]              // can't be shown)
@@ -2106,6 +2348,9 @@ _ex_load:
         bl      _ex_highlight
         mov     x0, x19
         bl      _ex_title
+        mov     x0, x19                         // Markdown: Preview, maybe rendered
+        ldr     x1, [sp]
+        bl      _ex_md_update
         LEAVE
 Lld_note:
         mov     x1, x0

@@ -1,0 +1,5 @@
+# Built by make (releases are built by .github/workflows/release.yml)
+/plumb
+/Plumb.app/
+/dist/
+.DS_Store

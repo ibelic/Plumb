@@ -2168,6 +2168,7 @@ Lhelp:
         .ascii  "⇧⌘E\tShow the Explorer: the folder's files\n"
         .ascii  "Click a file\tEdit it; Return keeps the indentation\n"
         .ascii  "⌘S\tSave the file (it asks before unsaved edits get lost)\n"
+        .ascii  "⇧⌘V  or  Preview\tShow a Markdown file rendered (or the source again)\n"
         .ascii  "Right-click\tNew file or folder, rename, move to the Trash\n"
         .ascii  "#GITHUB ACTIONS\n"
         .ascii  "Click a run or job\tIts log, or its live progress while it runs\n"

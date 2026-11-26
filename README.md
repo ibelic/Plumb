@@ -7,7 +7,7 @@ A small VS Code–style git client (with a file explorer and editor) for Apple S
 - Remembers the session: on quit (and whenever tabs change) it saves the open tabs, which one was active, the window's position and size, and per tab the message you were typing, the sidebar width, the message box height and the file list height. The next launch reopens all of that without asking. Closing the window (or ⇧⌘W) keeps the tabs for next time; closing the last tab quits and the next launch asks for a folder. Plumb used to be called GitAsm; its first launch picks up GitAsm's saved session.
 - An **activity bar** on the far left switches the sidebar between **Source Control** (**⌃⇧G**, everything below) and the **Explorer** (**⇧⌘E**).
 - **Explorer**: the folder's files as a tree (folders first; `.git` and `.DS_Store` hidden), colored by git status like VS Code (modified, untracked, conflicts; a folder takes the color of the changes inside it), with git-ignored files dimmed. Click a folder to open or close it, a file to edit it. The header has New File, New Folder, Refresh and Collapse Folders; right-click adds Rename, Move to Trash and Reveal in Finder. It updates live as files change on disk.
-- **Editor**: a plain-text editor with line numbers and syntax colors for the same ~25 languages as the diffs, no line wrapping, 4-column tabs, and Return keeps the line's indentation. **⌘S** saves (in place, in the encoding the file was read with); a "●" after the path means unsaved edits, and Plumb asks before they'd be lost (opening another file, closing the tab, quitting). A file that changes on disk is read again unless it has unsaved edits. **⌘F** finds (in diffs and logs too). Binary files and files over 4 MB aren't edited.
+- **Editor**: a plain-text editor with line numbers and syntax colors for the same ~25 languages as the diffs, no line wrapping, 4-column tabs, and Return keeps the line's indentation. **⌘S** saves (in place, in the encoding the file was read with); a "●" after the path means unsaved edits, and Plumb asks before they'd be lost (opening another file, closing the tab, quitting). A file that changes on disk is read again unless it has unsaved edits. **⌘F** finds (in diffs and logs too). Markdown files get a **Preview** button (or **⇧⌘V**, which also toggles Source Control's Preview) that shows them rendered; it stays on for the next Markdown file. Binary files and files over 4 MB aren't edited.
 - **Any folder** opens, not just repositories. In a folder without one, Source Control shows **Initialize Repository** (`git init`, on `main` unless `init.defaultBranch` says otherwise); its files then show up as changes to commit.
 - **Publish Branch**: a branch without an upstream gets Publish Branch instead of Push. With an `origin` it pushes and sets the upstream; without one, it asks for a repository name and **private or public**, then runs `gh repo create NAME --private|--public --source . --remote origin --push` (needs the [GitHub CLI](https://cli.github.com), signed in).
 - Lists the changed files in a repository and updates live as files change on disk.
@@ -17,17 +17,28 @@ A small VS Code–style git client (with a file explorer and editor) for Apple S
 - The commit message box takes several lines: Return starts a new line, **⌘Return** commits. Drag the grip in its lower-right corner to make it taller or shorter (double-click the grip to reset it); the height is remembered.
 - **GitHub Actions** (below the file list) shows the workflow runs of the current branch, like VS Code's GitHub Actions view: runs expand into jobs and steps, with live status icons. Select a run, job or step to see its log on the right (it jumps to the first error, or to the step); while it's still running you see its jobs and steps update instead. Double-click (or right-click → Open on GitHub) opens it in the browser. It checks every 5 seconds while something is queued or running, and right after a push; otherwise once a minute.
 
+## Install
+
+Download `Plumb-<version>.dmg` from the [latest release](https://github.com/ibelic/Plumb/releases/latest), open it and drag Plumb to Applications. It needs an Apple Silicon Mac with macOS 13 or later.
+
+Plumb isn't notarized by Apple, so macOS blocks its first launch: open **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to the message about Plumb (only once). Or run `xattr -dr com.apple.quarantine /Applications/Plumb.app`.
+
 ## Build and run
 
 ```sh
-make                    # builds ./plumb (~175 KB)
+make                    # builds ./plumb (~220 KB)
 ./plumb ~/dev/myrepo    # last session + this repository (no argument: just the last session)
 make app                # Plumb.app (with its icon), double-click to open or drag it to the Dock
+make dist               # Plumb.app as dist/Plumb-<version>.dmg and .zip
 make icon               # redraw icon/AppIcon.icns from icon/make_icon.m
 make test               # unit tests for the buffer, syntax, Markdown and Actions-log modules
 ```
 
 Requires the Xcode command line tools (`clang`, `git`). The GitHub Actions panel needs the [GitHub CLI](https://cli.github.com) (`brew install gh`, then `gh auth login`).
+
+## Releases
+
+The version is `CFBundleShortVersionString` in `bundle/Info.plist`. Every push to `main` builds and tests Plumb on GitHub ([`.github/workflows/release.yml`](.github/workflows/release.yml)); when that version has no release yet, the workflow also runs `make dist` and publishes release `v<version>` with the `.dmg` and `.zip`, and that version's section of [CHANGELOG.md](CHANGELOG.md) as its notes. So releasing is: bump the version, add its CHANGELOG section, push.
 
 ## How it's built
 

@@ -424,6 +424,7 @@ _make_controller:
         METHOD  "showExplorer:", _m_show_explorer, "v@:@"
         METHOD  "showSCM:", _m_show_scm, "v@:@"
         METHOD  "saveFile:", _m_save_file, "v@:@"
+        METHOD  "togglePreviewMD:", _m_md_preview, "v@:@"
         METHOD  "applicationShouldTerminate:", _m_should_terminate, "Q@:@"
         METHOD  "observeValueForKeyPath:ofObject:change:context:", _m_appearance_changed, "v@:@@@^v"
         mov     x0, x20                         // + the GitHub Actions outline (actions.s)
@@ -464,6 +465,12 @@ _build_menu:
         mov     x0, x20
         mov     x2, x21
         MSG     "setSubmenu:"
+        MENUITEM x21, "About Plumb", "orderFrontStandardAboutPanel:", ""   // (the version)
+        CLS     x0, NSMenuItem
+        MSG     "separatorItem"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "addItem:"
         mov     w9, #13                         // "Commit  ⌘Return" (Return = new line in the box)
         strh    w9, [sp]
         CLS     x0, NSString
@@ -579,6 +586,12 @@ _build_menu:
         MENUITEM x21, "Source Control", "showSCM:", "g"
         mov     x2, #0x60000                    // control | shift
         MSG     "setKeyEquivalentModifierMask:"
+        CLS     x0, NSMenuItem
+        MSG     "separatorItem"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "addItem:"
+        MENUITEM x21, "Markdown Preview", "togglePreviewMD:", "V"
         CLS     x0, NSMenuItem                  // Window menu
         MSG     "new"
         mov     x20, x0
@@ -1105,7 +1118,7 @@ _fill_view:
         mov     x0, x20
         LEAVE
 
-// build_activity(NSView *root)     the activity bar: Explorer, Source Control
+// build_activity(NSView *root)     the activity bar: Source Control, Explorer
         .p2align 2
 _build_activity:
         ENTER
@@ -1131,22 +1144,22 @@ _build_activity:
         mov     x2, #17
         RECT    (ACT_W - 1), 0, 1, 720
         bl      _place
-        USTR    "Explorer (⇧⌘E)"
-        mov     x2, x0
-        mov     x0, x20
-        NSSTR   x1, "doc.on.doc"
-        SEL     x3, "showExplorer:"
-        mov     x4, #676
-        bl      _act_button
-        STORE   x0, g_act_ex
         USTR    "Source Control (⌃⇧G)"
         mov     x2, x0
         mov     x0, x20
         NSSTR   x1, "arrow.triangle.branch"
         SEL     x3, "showSCM:"
-        mov     x4, #632
+        mov     x4, #676
         bl      _act_button
         STORE   x0, g_act_scm
+        USTR    "Explorer (⇧⌘E)"
+        mov     x2, x0
+        mov     x0, x20
+        NSSTR   x1, "doc.on.doc"
+        SEL     x3, "showExplorer:"
+        mov     x4, #632
+        bl      _act_button
+        STORE   x0, g_act_ex
         CLS     x0, NSBox                       // the mark next to the shown one
         MSG     "alloc"
         RECT    0, 0, 2, 28
@@ -2681,39 +2694,50 @@ _render_diff:
         LEAVE
 
 // NSAttributedString *render_markdown(const char *path)
-// Markdown -> HTML (markdown.s) -> AppKit's HTML importer.
+// The Markdown file the right pane shows (g_view_raw), rendered.
         .p2align 2
 _render_markdown:
+        ENTER
+        bl      _nsstr_utf8
+        mov     x19, x0
+        bl      _git_root                       // base URL = the file itself
+        bl      _nsstr_utf8
+        mov     x2, x19
+        MSG     "stringByAppendingPathComponent:"
+        mov     x2, x0
+        ADDR    x9, g_view_raw
+        ldp     x0, x1, [x9]
+        bl      _md_attributed
+        LEAVE
+
+// NSAttributedString *md_attributed(const u8 *text, u64 len, NSString *path)
+// Markdown -> HTML (markdown.s) -> AppKit's HTML importer. path (the file's
+// absolute path) is the base URL for relative links.
+        .globl  _md_attributed
+        .p2align 2
+_md_attributed:
         ENTER   32
         ZBUF    0
-        mov     x19, x0
-        ADDR    x9, g_view_raw                  // the HTML import runs on the main
-        ldr     x9, [x9, #8]                    // thread: cap the preview at 2 MB
-        lsr     x9, x9, #21
-        cbz     x9, 2f
+        mov     x22, x0
+        mov     x23, x1
+        mov     x19, x2
+        lsr     x9, x23, #21                    // the HTML import runs on the main
+        cbz     x9, 2f                          // thread: cap the preview at 2 MB
         USTR    "This Markdown file is too large to preview."
         bl      _make_message
         LEAVE
 2:      bl      _is_dark
         mov     x3, x0
-        ADDR    x9, g_view_raw
-        ldp     x0, x1, [x9]
+        mov     x0, x22
+        mov     x1, x23
         mov     x2, sp
         bl      _md_to_html
         CLS     x0, NSData
         ldp     x2, x3, [sp]
         MSG     "dataWithBytes:length:"
         mov     x20, x0
-        bl      _git_root                       // base URL = the file itself
-        bl      _nsstr_utf8
-        mov     x21, x0
-        mov     x0, x19
-        bl      _nsstr_utf8
-        mov     x2, x0
-        mov     x0, x21
-        MSG     "stringByAppendingPathComponent:"
-        mov     x2, x0
         CLS     x0, NSURL
+        mov     x2, x19
         MSG     "fileURLWithPath:"
         mov     x21, x0
         CLS     x0, NSAttributedString
@@ -2759,6 +2783,7 @@ _set_content:
         LEAVE
 
 // u64 is_markdown(const char *path)       .md / .markdown (any case)
+        .globl  _is_markdown
         .p2align 2
 _is_markdown:
         ENTER
@@ -3014,7 +3039,31 @@ _m_appearance_changed:
         LOAD    x9, g_window                    // not before the UI exists
         cbz     x9, 1f
         bl      _show_selected
-1:      LEAVE
+1:      bl      _ex_appearance_all              // and the editors' previews
+        LEAVE
+
+// - togglePreviewMD:      ⇧⌘V: the Markdown preview of the shown pane
+        .p2align 2
+_m_md_preview:
+        ENTER
+        LOAD    x9, g_tab_root
+        cbz     x9, 8f
+        LOAD    x9, g_mode
+        cbz     x9, 1f
+        LOAD    x0, g_explorer                  // the editor's file
+        bl      _ex_toggle_preview
+        cbz     x0, 8f
+        LEAVE
+1:      LOAD    x0, g_preview_btn               // the changed file's (as if clicked)
+        MSG     "isHidden"
+        tst     w0, #0xff
+        b.ne    8f
+        LOAD    x0, g_preview_btn
+        mov     x2, #0
+        MSG     "performClick:"
+        LEAVE
+8:      bl      _NSBeep
+        LEAVE
 
         .p2align 2
 _m_toggle_preview:
@@ -3790,7 +3839,11 @@ _snapshot_mode:
         bl      _ex_open
         mov     x9, #1
         STORE   x9, g_snap_explorer
-        LOAD    x0, g_snap_type                 // --type TEXT, --save
+        LOAD    x9, g_snap_preview              // --preview: a Markdown file rendered
+        cbz     x9, 51f
+        LOAD    x0, g_explorer
+        bl      _ex_toggle_preview
+51:     LOAD    x0, g_snap_type                 // --type TEXT, --save
         cbz     x0, 6f
         bl      _nsstr_utf8
         mov     x1, x0

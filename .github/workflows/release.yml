@@ -1,0 +1,73 @@
+# Every push to main builds Plumb and runs its tests. When the version in
+# bundle/Info.plist has no GitHub release yet, it also packages Plumb.app
+# (make dist: a .dmg and a .zip) and publishes release v<version>, with that
+# version's section of CHANGELOG.md as the release notes. So a release is
+# made by bumping the version (and adding its CHANGELOG section) and pushing.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write                       # create releases and their tags
+
+concurrency:
+  group: release                        # one at a time: never two releases of one version
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest               # Apple Silicon: Plumb is ARM64 assembly
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' bundle/Info.plist)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "v$version is already released: build and test only."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$version is new: it will be released."
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and test
+        run: |
+          uname -m
+          make
+          make test
+
+      - name: Package
+        if: steps.version.outputs.release == 'true'
+        run: make dist
+
+      - name: Publish the release
+        if: steps.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '/^## /{ p = ($2 == v); next } p' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then echo "Plumb $VERSION" > notes.md; fi
+          cat >> notes.md <<'EOF'
+
+          ---
+
+          **Install:** download the `.dmg` below, open it and drag Plumb to Applications. Needs an Apple Silicon Mac with macOS 13 or later.
+
+          Plumb isn't notarized by Apple, so macOS blocks its first launch. Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to the message about Plumb (only once). Or run `xattr -dr com.apple.quarantine /Applications/Plumb.app` in Terminal.
+          EOF
+          gh release create "v$VERSION" \
+            "dist/Plumb-$VERSION.dmg" "dist/Plumb-$VERSION.zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Plumb $VERSION" \
+            --notes-file notes.md
