@@ -486,11 +486,13 @@ _git_push:
         bl      _git_run
         LEAVE
 
-// u64 git_can_push(void)    what Push can do:
-//   1  push: commits the upstream doesn't have yet
+// u64 git_can_push(u64 counts[3])    what the Push button can do:
+//   1  sync with the upstream: counts = {ahead, behind, 1} (one may be 0)
 //   2  publish the branch to origin (no upstream yet: push -u origin HEAD)
 //   3  publish it to a new GitHub repository (no upstream, no origin)
-//   0  nothing: up to date, detached HEAD, or no commit yet
+//   0  nothing: up to date (counts[2] = 1), detached HEAD or no commit yet
+// counts: commits only HEAD has, commits only the upstream has (as of the
+// last fetch), and whether there is an upstream.
         .globl  _git_can_push
         .p2align 2
 _git_can_push:
@@ -498,19 +500,40 @@ _git_can_push:
         stp     xzr, xzr, [sp, #64]             // temp buf at [sp+64]
         str     xzr, [sp, #80]
         mov     x19, #0
+        mov     x20, x0
+        stp     xzr, xzr, [x20]
+        str     xzr, [x20, #16]
         ARG     0, "git"
         ARG     1, "rev-list"
-        ARG     2, "-n"
-        ARG     3, "1"
-        ARG     4, "@{u}..HEAD"
+        ARG     2, "--left-right"
+        ARG     3, "--count"
+        ARG     4, "@{u}...HEAD"                // "behind<TAB>ahead"
         ARGEND  5
         mov     x0, sp
         add     x1, sp, #64
         mov     x2, #0
         bl      _git_run
         cbnz    x0, 1f
-        ldr     x9, [sp, #72]                   // a commit the upstream lacks?
-        cmp     x9, #0
+        mov     x9, #1
+        str     x9, [x20, #16]                  // there is an upstream
+        ldr     x0, [sp, #64]
+        cbz     x0, 9f
+        mov     x1, #0
+        mov     w2, #10
+        bl      _strtoul
+        str     x0, [x20, #8]                   // behind
+        mov     x21, x0
+        ldr     x0, [sp, #64]
+        mov     w1, #9
+        bl      _strchr
+        cbz     x0, 2f
+        add     x0, x0, #1
+        mov     x1, #0
+        mov     w2, #10
+        bl      _strtoul
+        str     x0, [x20]                       // ahead
+        orr     x21, x21, x0
+2:      cmp     x21, #0
         cset    x19, ne
         b       9f
 1:      add     x0, sp, #64                     // no upstream: on a branch, with a commit?
@@ -607,6 +630,216 @@ _git_ignored:
         mov     x3, #0
         bl      _git_run_in
         LEAVE
+
+// i64 git_pull(buf *out)     git pull --autostash: uncommitted changes are put
+// aside and back. It merges, unless the user's pull.rebase says to rebase.
+        .globl  _git_pull
+        .p2align 2
+_git_pull:
+        ENTER   48
+        mov     x19, x0
+        ARG     0, "git"
+        ARG     1, "config"
+        ARG     2, "--get"
+        ARG     3, "pull.rebase"
+        ARGEND  4
+        mov     x0, sp
+        mov     x1, x19
+        mov     x2, #0
+        bl      _git_run
+        mov     x20, x0
+        mov     x0, x19
+        bl      _buf_clear
+        ARG     0, "git"
+        ARG     1, "pull"
+        ARG     2, "--autostash"
+        ARGEND  3
+        cbz     x20, 1f                         // pull.rebase is set: as it says
+        ARG     3, "--no-rebase"
+        ARGEND  4
+1:      mov     x0, sp
+        mov     x1, x19
+        mov     x2, #1
+        bl      _git_run
+        LEAVE
+
+// i64 git_fetch(const char *root, buf *out)     git fetch --prune, in root
+        .globl  _git_fetch
+        .p2align 2
+_git_fetch:
+        ENTER   48
+        mov     x19, x0
+        mov     x20, x1
+        ARG     0, "git"
+        ARG     1, "fetch"
+        ARG     2, "--prune"
+        ARG     3, "--quiet"
+        ARGEND  4
+        mov     x0, x19
+        mov     x1, sp
+        mov     x2, x20
+        mov     x3, #1
+        bl      _git_run_in
+        LEAVE
+
+// i64 git_switch(const char *branch, u64 remote, buf *out)
+//   git switch BRANCH; a remote one (origin/x): git switch --track origin/x
+        .globl  _git_switch
+        .p2align 2
+_git_switch:
+        ENTER   48
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        ARG     0, "git"
+        ARG     1, "switch"
+        cbz     x20, 1f
+        ARG     2, "--track"
+        ARGR    3, x19
+        ARGEND  4
+        b       2f
+1:      ARGR    2, x19
+        ARGEND  3
+2:      mov     x0, sp
+        mov     x1, x21
+        mov     x2, #1
+        bl      _git_run
+        LEAVE
+
+// i64 git_new_branch(const char *name, buf *out)     git switch -c NAME
+        .globl  _git_new_branch
+        .p2align 2
+_git_new_branch:
+        ENTER   48
+        mov     x19, x0
+        mov     x20, x1
+        ARG     0, "git"
+        ARG     1, "switch"
+        ARG     2, "-c"
+        ARGR    3, x19
+        ARGEND  4
+        mov     x0, sp
+        mov     x1, x20
+        mov     x2, #1
+        bl      _git_run
+        LEAVE
+
+// i64 git_discard(const char *path, u64 code, buf *out)     a file's changes:
+//   'A' (new in the index): git rm --cached (the caller trashes the file)
+//   'M', 'D': git restore --source=HEAD --staged --worktree
+        .globl  _git_discard
+        .p2align 2
+_git_discard:
+        ENTER   80
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        ARG     0, "git"
+        cmp     x20, #'A'
+        b.ne    1f
+        ARG     1, "rm"
+        ARG     2, "--cached"
+        ARG     3, "--quiet"
+        ARG     4, "--"
+        ARGR    5, x19
+        ARGEND  6
+        b       2f
+1:      ARG     1, "restore"
+        ARG     2, "--source=HEAD"
+        ARG     3, "--staged"
+        ARG     4, "--worktree"
+        ARG     5, "--"
+        ARGR    6, x19
+        ARGEND  7
+2:      mov     x0, sp
+        mov     x1, x21
+        mov     x2, #1
+        bl      _git_run
+        LEAVE
+
+// i64 git_branches(u64 remote, buf *out)    the newest 40 local (0) or remote
+// (1: "origin/x") branches, one per line
+        .globl  _git_branches
+        .p2align 2
+_git_branches:
+        ENTER   64
+        mov     x19, x0
+        mov     x20, x1
+        ARG     0, "git"
+        ARG     1, "for-each-ref"
+        ARG     2, "--sort=-committerdate"
+        ARG     3, "--count=40"
+        ARG     4, "--format=%(refname:lstrip=2)"
+        ARG     5, "refs/heads"
+        cbz     x19, 1f
+        ARG     5, "refs/remotes"
+1:      ARGEND  6
+        mov     x0, sp
+        mov     x1, x20
+        mov     x2, #0
+        bl      _git_run
+        LEAVE
+
+// i64 git_commit_paths(const char *message, const char **paths, u64 n, buf *out)
+// Commits just these paths: git add -A -- PATHS, git commit -m MESSAGE -- PATHS
+// (other changes, staged or not, stay as they are)
+        .globl  _git_commit_paths
+        .p2align 2
+_git_commit_paths:
+        ENTER
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        add     x0, x21, #6
+        lsl     x0, x0, #3
+        bl      _malloc
+        mov     x23, x0                         // argv
+        CSTR    x9, "git"
+        str     x9, [x23]
+        CSTR    x9, "add"
+        str     x9, [x23, #8]
+        CSTR    x9, "-A"
+        str     x9, [x23, #16]
+        CSTR    x9, "--"
+        str     x9, [x23, #24]
+        add     x0, x23, #32
+        mov     x1, #4
+        bl      Lcp_paths
+        mov     x0, x23
+        mov     x1, x22
+        mov     x2, #1
+        bl      _git_run
+        cbnz    x0, 9f
+        CSTR    x9, "commit"
+        str     x9, [x23, #8]
+        CSTR    x9, "-m"
+        str     x9, [x23, #16]
+        str     x19, [x23, #24]
+        CSTR    x9, "--"
+        str     x9, [x23, #32]
+        add     x0, x23, #40
+        bl      Lcp_paths
+        mov     x0, x23
+        mov     x1, x22
+        mov     x2, #1
+        bl      _git_run
+9:      mov     x24, x0
+        mov     x0, x23
+        bl      _free
+        mov     x0, x24
+        LEAVE
+// internal: copy the n paths (x20, x21) to x0.., then a NULL
+Lcp_paths:
+        mov     x9, #0
+1:      cmp     x9, x21
+        b.hs    2f
+        ldr     x10, [x20, x9, lsl #3]
+        str     x10, [x0, x9, lsl #3]
+        add     x9, x9, #1
+        b       1b
+2:      str     xzr, [x0, x9, lsl #3]
+        ret
 
 // void gh_user(buf *out)      who the GitHub CLI is signed in as ("" if unknown)
         .globl  _gh_user

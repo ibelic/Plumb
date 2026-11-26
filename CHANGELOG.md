@@ -2,6 +2,14 @@
 
 Each version's section is the text of its GitHub release.
 
+## 0.4.0 — 2026-11-26
+
+- **Pull, Push and Sync**, with how many commits each way: the button next to Commit says **↑ Push 2**, **↓ Pull 3** or **⇅ Sync ↓3 ↑2**. Pull keeps your uncommitted changes. Plumb fetches in the background (when a tab is shown, when it comes to the front, every 3 minutes), so the counts stay current. Repository menu: Pull ⇧⌘P, Push ⌘P, Fetch ⇧⌘T.
+- **Choose what to commit**: a checkbox per changed file; only checked files are committed. An unchecked file stays unchecked while it's changed.
+- **Right-click a changed file**: Open in Editor, Discard Changes… (a new file goes to the Trash), check all / none, Reveal in Finder.
+- **Branches**: click the branch name (⌘B) to switch to a local branch or a colleague's remote one; **New Branch…** (⇧⌘N) takes your uncommitted changes along.
+- Plumb is now MIT licensed.
+
 ## 0.3.0 — 2026-11-26
 
 - **Plumb updates itself.** Plumb → **Check for Updates…**, and a daily check (switch it off with **Check for Updates Automatically**). A new version is offered with its release notes; **Install and Relaunch** downloads it, checks it (checksum, version, signature), then swaps the app and reopens it with your tabs as they were. The old version goes to the Trash.

@@ -358,6 +358,7 @@ _tab_start:
         bl      _ac_poll                        //  its branch, from refresh)
         mov     x0, #1
         bl      _refresh
+        bl      _fetch_auto                     // and how far behind the remote it is
         LEAVE
 
 // tab_select(tab)       a click on a tab, ⇧⌘] / ⇧⌘[
@@ -2130,8 +2131,8 @@ _tt_print:
         MSG     "frame"
         str     d2, [sp, #8]
         LOAD    x0, g_table
-        MSG     "tableColumns"
-        MSG     "firstObject"
+        NSSTR   x2, "name"
+        MSG     "tableColumnWithIdentifier:"
         MSG     "width"
         str     d0, [sp, #16]
         CSTR    x0, " shown=%ld table=%.0f name=%.0f"
@@ -2174,11 +2175,17 @@ Lhelp:
         .ascii  "⌘Return\tCommit all changes with the message\n"
         .ascii  "Return\tNew line in the message\n"
         .ascii  "Drag  ◢\tResize the message box (double-click resets it)\n"
-        .ascii  "Push\tPush the branch (and set its upstream if it's new)\n"
-        .ascii  "Publish Branch\tNo origin yet: a new private or public GitHub repository\n"
+        .ascii  "Checkboxes\tOnly checked files are committed (right-click: check all / none)\n"
+        .ascii  "↑ ↓ ⇅\tPush, Pull or Sync, with how many commits each way\n"
+        .ascii  "⌘P   ⇧⌘P   ⇧⌘T\tPush, Pull, Fetch (it also fetches every few minutes)\n"
+        .ascii  "Publish Branch\tNo upstream yet: push and track it (or a new GitHub repository)\n"
+        .ascii  "#BRANCHES\n"
+        .ascii  "⌘B  or  ⎇ main ▾\tSwitch to a local or remote branch\n"
+        .ascii  "⇧⌘N\tNew branch from the current one, with your changes\n"
         .ascii  "#CHANGES\n"
         .ascii  "⌃⇧G\tShow Source Control (the activity bar on the left)\n"
         .ascii  "Click a file\tSee its changes; it jumps to the first one\n"
+        .ascii  "Right-click\tOpen in Editor, Discard Changes, Reveal in Finder\n"
         .ascii  "Preview\tShow a Markdown file rendered\n"
         .ascii  "⌘F\tFind in the diff (⌘G next, ⇧⌘G previous)\n"
         .ascii  "⌘R\tRefresh (it also updates when files change on disk)\n"

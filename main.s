@@ -255,9 +255,48 @@ Lm_arg:
 53:     mov     x0, x22                         // --update-test FEED_URL (self-test, update.s)
         CSTR    x1, "--update-test"
         bl      _strcmp
-        cbnz    w0, 5f
+        cbnz    w0, 54f
         bl      Lm_value
         STORE   x0, _g_upd_test
+        b       Lm_arg_next
+54:     mov     x0, x22                         // --exclude PATH (tests: uncheck it)
+        CSTR    x1, "--exclude"
+        bl      _strcmp
+        cbnz    w0, 55f
+        bl      Lm_value
+        STORE   x0, g_snap_exclude
+        b       Lm_arg_next
+55:     mov     x0, x22                         // --switch BRANCH (self-test)
+        CSTR    x1, "--switch"
+        bl      _strcmp
+        cbnz    w0, 56f
+        bl      Lm_value
+        STORE   x0, g_snap_switch
+        b       Lm_auto_action
+56:     mov     x0, x22                         // --new-branch NAME (self-test)
+        CSTR    x1, "--new-branch"
+        bl      _strcmp
+        cbnz    w0, 57f
+        bl      Lm_value
+        STORE   x0, g_snap_newbranch
+        b       Lm_auto_action
+57:     mov     x0, x22                         // --discard PATH (self-test)
+        CSTR    x1, "--discard"
+        bl      _strcmp
+        cbnz    w0, 58f
+        bl      Lm_value
+        STORE   x0, g_snap_discard
+        b       Lm_auto_action
+58:     mov     x0, x22                         // --fetch (self-test)
+        CSTR    x1, "--fetch"
+        bl      _strcmp
+        cbnz    w0, 5f
+        mov     x9, #1
+        STORE   x9, g_snap_fetch
+Lm_auto_action:                                 // (a headless self-test)
+        LOAD    x9, g_auto
+        orr     x9, x9, #8
+        STORE   x9, g_auto
         b       Lm_arg_next
 5:      mov     x0, x22
         CSTR    x1, "-psn_"                     // Finder's process serial number
@@ -371,6 +410,7 @@ Lm_arg_done:
         bl      _tabs_test_start                // self-test: drive the tabs, then quit
         b       5f
 7:      bl      _upd_launch                     // updates: the daily check (update.s)
+        bl      _fetch_launch                   // fetching every 3 minutes
         LOAD    x0, g_app
         mov     x2, #1
         MSG     "activateIgnoringOtherApps:"
@@ -392,6 +432,7 @@ Lm_arg_done:
         bl      _exit
 61:     mov     x0, #1
         bl      _refresh
+        bl      _test_exclude                   // --exclude PATH
         LOAD    x0, g_snapshot
         cbz     x0, 3f
         bl      _snapshot_mode                  // does not return
@@ -432,6 +473,24 @@ _make_controller:
         METHOD  "bgPush:", _m_bg_push, "v@:@"
         METHOD  "opDone:", _m_op_done, "v@:@"
         METHOD  "bgPublish:", _m_bg_publish, "v@:@"
+        METHOD  "bgPull:", _m_bg_pull, "v@:@"
+        METHOD  "bgSync:", _m_bg_sync, "v@:@"
+        METHOD  "bgSwitch:", _m_bg_switch, "v@:@"
+        METHOD  "pull:", _m_pull, "v@:@"
+        METHOD  "pushOnly:", _m_push_only, "v@:@"
+        METHOD  "fetch:", _m_fetch, "v@:@"
+        METHOD  "fetchBg:", _m_fetch_bg, "v@:@"
+        METHOD  "fetchDone:", _m_fetch_done, "v@:@"
+        METHOD  "fetchTick:", _m_fetch_tick, "v@:@"
+        METHOD  "branchMenu:", _m_branch_menu, "v@:@"
+        METHOD  "branchPick:", _m_branch_pick, "v@:@"
+        METHOD  "newBranch:", _m_new_branch, "v@:@"
+        METHOD  "tableView:setObjectValue:forTableColumn:row:", _m_set_cell, "v@:@@@q"
+        METHOD  "fileOpen:", _m_file_open, "v@:@"
+        METHOD  "fileDiscard:", _m_file_discard, "v@:@"
+        METHOD  "fileCheckAll:", _m_file_check_all, "v@:@"
+        METHOD  "fileUncheckAll:", _m_file_uncheck_all, "v@:@"
+        METHOD  "fileReveal:", _m_file_reveal, "v@:@"
         METHOD  "initRepo:", _m_init_repo, "v@:@"
         METHOD  "showExplorer:", _m_show_explorer, "v@:@"
         METHOD  "showSCM:", _m_show_scm, "v@:@"
@@ -608,6 +667,40 @@ _build_menu:
         mov     x0, x21
         MSG     "addItem:"
         MENUITEM x21, "Markdown Preview", "togglePreviewMD:", "V"
+        CLS     x0, NSMenuItem                  // Repository menu
+        MSG     "new"
+        mov     x20, x0
+        mov     x0, x19
+        mov     x2, x20
+        MSG     "addItem:"
+        CLS     x0, NSMenu
+        MSG     "alloc"
+        NSSTR   x2, "Repository"
+        MSG     "initWithTitle:"
+        mov     x21, x0
+        mov     x0, x20
+        mov     x2, x21
+        MSG     "setSubmenu:"
+        MENUITEM x21, "Pull", "pull:", "P"
+        MENUITEM x21, "Push", "pushOnly:", "p"
+        MENUITEM x21, "Fetch", "fetch:", "T"
+        CLS     x0, NSMenuItem
+        MSG     "separatorItem"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "addItem:"
+        USTR    "Switch Branch…"
+        mov     x2, x0
+        mov     x0, x21
+        SEL     x3, "branchMenu:"
+        NSSTR   x4, "b"
+        MSG     "addItemWithTitle:action:keyEquivalent:"
+        USTR    "New Branch…"
+        mov     x2, x0
+        mov     x0, x21
+        SEL     x3, "newBranch:"
+        NSSTR   x4, "N"
+        MSG     "addItemWithTitle:action:keyEquivalent:"
         CLS     x0, NSMenuItem                  // Window menu
         MSG     "new"
         mov     x20, x0
@@ -1529,11 +1622,33 @@ _make_label:
 _build_left:
         ENTER
         mov     x19, x0
-        NSSTR   x0, ""                          // branch
-        mov     x1, #13
-        mov     x2, #1
-        bl      _make_label
-        STORE   x0, g_branch_lbl
+        NSSTR   x2, ""                          // the branch: click to switch
+        LOAD    x3, g_ctl
+        SEL     x4, "branchMenu:"
+        CLS     x0, NSButton
+        MSG     "buttonWithTitle:target:action:"
+        mov     x20, x0
+        STORE   x20, g_branch_lbl
+        mov     x2, #0
+        MSG     "setBordered:"
+        mov     x0, x20
+        mov     x2, #0                          // NSTextAlignmentLeft
+        MSG     "setAlignment:"
+        CLS     x0, NSFont
+        FLOAT   d0, 13
+        MSG     "boldSystemFontOfSize:"
+        mov     x2, x0
+        mov     x0, x20
+        MSG     "setFont:"
+        mov     x0, x20
+        MSG     "cell"
+        mov     x2, #4                          // long names end in "…"
+        MSG     "setLineBreakMode:"
+        USTR    "Switch to another branch, or create one (⌘B)"
+        mov     x2, x0
+        mov     x0, x20
+        MSG     "setToolTip:"
+        mov     x0, x20
         mov     x1, x19
         mov     x2, #10
         RECT    14, 688, 272, 20
@@ -2040,16 +2155,47 @@ _build_table:
         MSG     "initWithFrame:"
         mov     x20, x0
         STORE   x20, g_table
+        CLS     x0, NSTableColumn               // checkbox: commit this file?
+        MSG     "alloc"
+        NSSTR   x2, "chk"
+        MSG     "initWithIdentifier:"
+        mov     x23, x0
+        STORE   x23, g_col_chk
+        FLOAT   d0, 18
+        MSG     "setWidth:"
+        mov     x0, x23
+        mov     x2, #0
+        MSG     "setResizingMask:"
+        CLS     x0, NSButtonCell
+        MSG     "new"
+        mov     x24, x0
+        mov     x2, #3                          // NSButtonTypeSwitch
+        MSG     "setButtonType:"
+        mov     x0, x24
+        NSSTR   x2, ""
+        MSG     "setTitle:"
+        mov     x0, x24
+        mov     x2, #1                          // NSControlSizeSmall
+        MSG     "setControlSize:"
+        mov     x0, x23
+        mov     x2, x24
+        MSG     "setDataCell:"
+        mov     x0, x20
+        mov     x2, x23
+        MSG     "addTableColumn:"
         CLS     x0, NSTableColumn
         MSG     "alloc"
         NSSTR   x2, "name"
         MSG     "initWithIdentifier:"
         mov     x21, x0
-        FLOAT   d0, 250
+        FLOAT   d0, 232
         MSG     "setWidth:"
         mov     x0, x21
         mov     x2, #1                          // autoresizing
         MSG     "setResizingMask:"
+        mov     x0, x21
+        mov     x2, #0
+        MSG     "setEditable:"
         CLS     x0, NSTableColumn
         MSG     "alloc"
         NSSTR   x2, "st"
@@ -2061,6 +2207,9 @@ _build_table:
         mov     x0, x22
         mov     x2, #0
         MSG     "setResizingMask:"
+        mov     x0, x22
+        mov     x2, #0
+        MSG     "setEditable:"
         mov     x0, x20
         mov     x2, x21
         MSG     "addTableColumn:"
@@ -2074,8 +2223,40 @@ _build_table:
         FLOAT   d0, 20
         MSG     "setRowHeight:"
         mov     x0, x20
-        mov     x2, #5                          // first column takes the slack
-        MSG     "setColumnAutoresizingStyle:"
+        mov     x2, #1                          // the name column (the only one that
+        MSG     "setColumnAutoresizingStyle:"   // resizes) takes the slack
+        CLS     x0, NSMenu                      // right-click menu
+        MSG     "new"
+        mov     x24, x0
+        USTR    "Open in Editor"
+        mov     x1, x0
+        mov     x0, x24
+        SEL     x2, "fileOpen:"
+        bl      _menu_add
+        USTR    "Discard Changes…"
+        mov     x1, x0
+        mov     x0, x24
+        SEL     x2, "fileDiscard:"
+        bl      _menu_add
+        mov     x0, x24
+        bl      _menu_sep
+        NSSTR   x1, "Check All (commit every file)"
+        mov     x0, x24
+        SEL     x2, "fileCheckAll:"
+        bl      _menu_add
+        NSSTR   x1, "Uncheck All"
+        mov     x0, x24
+        SEL     x2, "fileUncheckAll:"
+        bl      _menu_add
+        mov     x0, x24
+        bl      _menu_sep
+        NSSTR   x1, "Reveal in Finder"
+        mov     x0, x24
+        SEL     x2, "fileReveal:"
+        bl      _menu_add
+        mov     x0, x20
+        mov     x2, x24
+        MSG     "setMenu:"
         mov     x0, x20
         mov     x2, #1                          // NSTableViewStyleFullWidth
         MSG     "setStyle:"
@@ -2243,12 +2424,13 @@ _update_buttons:
         LOAD    x9, g_busy
         cbz     x9, 1f
         ret
-1:      ENTER
-        LOAD    x9, g_count
-        cmp     x9, #0
+1:      ENTER   32
+        bl      _commit_count                   // the checked files
+        cmp     x0, #0
         cset    x2, ne
         LOAD    x0, g_commit_btn
         MSG     "setEnabled:"
+        ADDR    x0, g_counts
         bl      _git_can_push
         mov     x19, x0
         STORE   x19, g_push_kind
@@ -2256,27 +2438,96 @@ _update_buttons:
         cset    x2, ne
         LOAD    x0, g_push_btn
         MSG     "setEnabled:"
-        cmp     x19, #2                         // 2, 3: Publish Branch
-        cset    x20, hs
-        LOAD    x9, g_push_title
-        cmp     x9, x20
-        b.eq    9f
-        STORE   x20, g_push_title
-        cbz     x20, 2f
-        USTR    "☁︎ Publish Branch"
+        ZBUF    0                               // the title, with the counts
+        mov     x21, #0                         // tooltip
+        cmp     x19, #2
+        b.hs    Lub_publish
+        cbz     x19, Lub_push
+        ADDR    x9, g_counts
+        ldp     x22, x23, [x9]                  // ahead, behind
+        cbz     x23, Lub_ahead
+        cbz     x22, Lub_behind
+        mov     x0, sp                          // both: "⇅ Sync ↓3 ↑2"
+        CSTR    x1, "⇅ Sync ↓"
+        bl      _buf_puts
+        mov     x0, sp
+        mov     x1, x23
+        bl      _buf_put_dec
+        mov     x0, sp
+        CSTR    x1, " ↑"
+        bl      _buf_puts
+        mov     x0, sp
+        mov     x1, x22
+        bl      _buf_put_dec
+        USTR    "Pull the remote's new commits, then push yours"
         mov     x21, x0
+        b       Lub_set
+Lub_behind:
+        mov     x0, sp                          // "↓ Pull 3"
+        CSTR    x1, "↓ Pull "
+        bl      _buf_puts
+        mov     x0, sp
+        mov     x1, x23
+        bl      _buf_put_dec
+        USTR    "Get the remote's new commits (git pull)"
+        mov     x21, x0
+        b       Lub_set
+Lub_ahead:
+        mov     x0, sp                          // "↑ Push 2"
+        CSTR    x1, "↑ Push "
+        bl      _buf_puts
+        mov     x0, sp
+        mov     x1, x22
+        bl      _buf_put_dec
+        USTR    "Push your commits to the remote"
+        mov     x21, x0
+        b       Lub_set
+Lub_publish:
+        mov     x0, sp
+        CSTR    x1, "☁︎ Publish Branch"
+        bl      _buf_puts
         USTR    "Push this branch and track it (a new GitHub repository if there's no origin yet)"
-        b       3f
-2:      USTR    "↑ Push"
         mov     x21, x0
-        mov     x0, #0
-3:      mov     x2, x0
+        b       Lub_set
+Lub_push:
+        mov     x0, sp                          // nothing to push or pull
+        CSTR    x1, "↑ Push"
+        bl      _buf_puts
+Lub_set:
+        ldp     x0, x1, [sp]
+        bl      _nsstr_bytes
+        mov     x20, x0
+        mov     x0, sp
+        bl      _buf_free
+        LOAD    x0, g_push_title                // changed?
+        cbz     x0, 1f
+        mov     x2, x20
+        MSG     "isEqualToString:"
+        tst     w0, #0xff
+        b.ne    9f
+1:      LOAD    x0, g_push_title
+        bl      _objc_release
+        mov     x0, x20
+        bl      _objc_retain
+        STORE   x0, g_push_title
         LOAD    x0, g_push_btn
-        MSG     "setToolTip:"
+        mov     x2, x20
+        MSG     "setTitle:"
         LOAD    x0, g_push_btn
         mov     x2, x21
-        MSG     "setTitle:"
+        MSG     "setToolTip:"
 9:      LEAVE
+
+// u64 commit_count()     the changed files that are checked (they get committed)
+        .p2align 2
+_commit_count:
+        ENTER
+        LOAD    x19, g_count
+        LOAD    x0, g_excluded
+        MSG     "count"                         // (only files still changed are in it)
+        subs    x0, x19, x0
+        csel    x0, x0, xzr, hs
+        LEAVE
 
 // Attributed strings for every row of the file list.
         .p2align 2
@@ -2292,6 +2543,14 @@ _rebuild_rows:
         CLS     x0, NSMutableArray
         MSG     "new"
         STORE   x0, g_codes
+        LOAD    x0, g_checks                    // checkboxes: unchecked files stay
+        MSG     "release"                       // unchecked while they're changed
+        CLS     x0, NSMutableArray
+        MSG     "new"
+        STORE   x0, g_checks
+        CLS     x0, NSMutableSet
+        MSG     "new"
+        mov     x28, x0                         // the unchecked ones still changed
         ADDR    x9, g_entries
         ldp     x19, x20, [x9]
         add     x20, x19, x20
@@ -2301,6 +2560,24 @@ Lrr_loop:
         ldr     x21, [x19]                      // path
         ldp     w22, w23, [x19, #8]             // length, status code
         add     x19, x19, #16
+        mov     x0, x21                         // checked?
+        mov     x1, x22
+        bl      _nsstr_bytes
+        mov     x24, x0
+        LOAD    x0, g_excluded
+        mov     x2, x24
+        MSG     "containsObject:"
+        and     x25, x0, #1
+        cbz     x25, 1f
+        mov     x0, x28
+        mov     x2, x24
+        MSG     "addObject:"
+1:      eor     x2, x25, #1
+        CLS     x0, NSNumber
+        MSG     "numberWithBool:"
+        mov     x2, x0
+        LOAD    x0, g_checks
+        MSG     "addObject:"
         mov     x24, x22                        // find the last '/'
 1:      cbz     x24, 2f
         sub     x9, x24, #1
@@ -2375,6 +2652,9 @@ Lrr_loop:
         MSGTO   x26, "release"
         b       Lrr_loop
 Lrr_done:
+        LOAD    x0, g_excluded
+        bl      _objc_release
+        STORE   x28, g_excluded
         LEAVE
 
         .p2align 2
@@ -2384,7 +2664,17 @@ _update_changes_label:
         mov     x0, sp
         CSTR    x1, "CHANGES   "
         bl      _buf_puts
+        bl      _commit_count                   // "CHANGES   5 of 6" when some are
+        LOAD    x9, g_count                     // unchecked
+        cmp     x0, x9
+        b.eq    1f
+        mov     x1, x0
         mov     x0, sp
+        bl      _buf_put_dec
+        mov     x0, sp
+        CSTR    x1, " of "
+        bl      _buf_puts
+1:      mov     x0, sp
         LOAD    x1, g_count
         bl      _buf_put_dec
         ldp     x0, x1, [sp]
@@ -2409,9 +2699,14 @@ _update_branch:
         USTR    "⎇  "
         mov     x2, x19
         MSG     "stringByAppendingString:"
+        mov     x19, x0
+        USTR    "  ▾"                           // (a menu)
+        mov     x2, x0
+        mov     x0, x19
+        MSG     "stringByAppendingString:"
         mov     x2, x0
         LOAD    x0, g_branch_lbl
-        MSG     "setStringValue:"
+        MSG     "setTitle:"
         ldp     x0, x1, [sp]                    // the Actions panel follows the branch
         bl      _ac_set_branch
         mov     x0, sp
@@ -2910,13 +3205,21 @@ _m_cell_value:
         cmp     x21, x9
         b.hs    1f
         mov     x0, x19
+        ADDR    x1, g_col_chk
+        bl      _table_var
+        ldr     x9, [x0]
+        ADDR    x22, g_checks                   // the checkbox
+        cmp     x20, x9
+        b.eq    3f
+        mov     x0, x19
         ADDR    x1, g_col_stat
         bl      _table_var
         ldr     x9, [x0]
-        ADDR    x1, g_names
+        ADDR    x22, g_names
         cmp     x20, x9
-        b.ne    2f
-        ADDR    x1, g_codes
+        b.ne    3f
+        ADDR    x22, g_codes
+3:      mov     x1, x22
 2:      mov     x0, x19
         bl      _table_var
         ldr     x0, [x0]
@@ -3039,6 +3342,7 @@ _m_refresh:
         bl      _refresh
         mov     x0, #0                          // GitHub Actions too (unless just done)
         bl      _ac_poll
+        bl      _fetch_auto                     // the remote (unless just done)
         bl      _badges_refresh                 // and the other tabs' badges
 9:      LEAVE
 
@@ -3124,19 +3428,53 @@ _m_commit:
         LOAD    x2, g_msg_field
         MSG     "makeFirstResponder:"
         b       9f
-1:      LOAD    x9, g_count
-        cbnz    x9, 2f
+1:      bl      _commit_count
+        cbnz    x0, 2f
         USTR    "Nothing to commit."
-        mov     x1, #COL_DIM
+        LOAD    x9, g_count
+        cbz     x9, 11f
+        USTR    "No files are checked for this commit."
+11:     mov     x1, #COL_DIM
         bl      _set_status
         b       9f
 2:      mov     x9, #1
         STORE   x9, g_op_kind
         USTR    "Committing…"
         bl      _set_busy
-        LOAD    x0, g_ctl
+        CLS     x0, NSMutableArray              // [message] (everything), or
+        MSG     "array"                         // [message, the checked files]
+        mov     x20, x0
+        mov     x2, x19
+        MSG     "addObject:"
+        LOAD    x0, g_excluded
+        MSG     "count"
+        cbz     x0, 4f
+        CLS     x0, NSMutableArray
+        MSG     "array"
+        mov     x21, x0
+        mov     x22, #0
+3:      LOAD    x9, g_count
+        cmp     x22, x9
+        b.hs    31f
+        LOAD    x0, g_checks
+        mov     x2, x22
+        MSG     "objectAtIndex:"
+        MSG     "boolValue"
+        tst     w0, #0xff
+        b.eq    32f
+        mov     x0, x22
+        bl      _entry_path
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "addObject:"
+32:     add     x22, x22, #1
+        b       3b
+31:     mov     x0, x20
+        mov     x2, x21
+        MSG     "addObject:"
+4:      LOAD    x0, g_ctl
         SEL     x2, "bgCommit:"
-        mov     x3, x19
+        mov     x3, x20
         MSG     "performSelectorInBackground:withObject:"
 9:      LEAVE
 
@@ -3152,15 +3490,192 @@ _m_push:
         b.ne    1f
         bl      _publish_github
         b       9f
-1:      mov     x9, #2
-        STORE   x9, g_op_kind
-        USTR    "Pushing…"
-        bl      _set_busy
-        LOAD    x0, g_ctl
+1:      cmp     x9, #1                          // with an upstream: push, pull or both
+        b.ne    2f
+        ADDR    x9, g_counts
+        ldp     x10, x11, [x9]                  // ahead, behind
+        cbz     x11, 2f
+        cbz     x10, 3f
+        bl      _do_sync
+        b       9f
+3:      bl      _do_pull
+        b       9f
+2:      bl      _do_push
+9:      LEAVE
+
+// - pushOnly:      Repository > Push (⌘P): push, never pull
+        .p2align 2
+_m_push_only:
+        ENTER
+        bl      _repo_ready
+        cbz     x0, 9f
+        LOAD    x9, g_push_kind
+        cmp     x9, #3
+        b.ne    1f
+        bl      _publish_github
+        b       9f
+1:      cmp     x9, #2
+        b.eq    2f
+        ADDR    x10, g_counts                   // commits to push?
+        ldr     x10, [x10]
+        cbz     x10, 3f
+2:      bl      _do_push
+        b       9f
+3:      USTR    "Nothing to push."
+        mov     x1, #COL_DIM
+        bl      _set_status
+9:      LEAVE
+
+// - pull:      Repository > Pull (⇧⌘P)
+        .p2align 2
+_m_pull:
+        ENTER
+        bl      _repo_ready
+        cbz     x0, 9f
+        ADDR    x9, g_counts                    // only with an upstream
+        ldr     x9, [x9, #16]
+        cbnz    x9, 1f
+        USTR    "This branch isn't on the remote yet, so there's nothing to pull. Publish it first."
+        mov     x1, #COL_ERR
+        bl      _set_status
+        b       9f
+1:      bl      _do_pull
+9:      LEAVE
+
+// u64 repo_ready()     a repository tab that isn't busy (else a beep)
+        .p2align 2
+_repo_ready:
+        ENTER
+        LOAD    x9, g_tab_root
+        cbz     x9, 8f
+        LOAD    x9, g_busy
+        cbnz    x9, 8f
+        LOAD    x9, g_norepo
+        cbnz    x9, 8f
+        mov     x0, #1
+        LEAVE
+8:      bl      _NSBeep
+        mov     x0, #0
+        LEAVE
+
+// do_push() / do_pull() / do_sync()     start it on a background thread
+        .p2align 2
+_do_push:
+        mov     x0, #2
+        CSTR    x1, "Pushing…"
         SEL     x2, "bgPush:"
         mov     x3, #0
+        b       _start_op
+        .p2align 2
+_do_pull:
+        mov     x0, #4
+        CSTR    x1, "Pulling…"
+        SEL     x2, "bgPull:"
+        mov     x3, #0
+        b       _start_op
+        .p2align 2
+_do_sync:
+        mov     x0, #5
+        CSTR    x1, "Pulling, then pushing…"
+        SEL     x2, "bgSync:"
+        mov     x3, #0
+        b       _start_op
+
+// start_op(u64 kind, const char *busy_text, SEL background, id arg = x3)
+        .p2align 2
+_start_op:
+        ENTER
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        STORE   x19, g_op_kind
+        mov     x0, x20
+        bl      _nsstr_utf8
+        bl      _set_busy
+        LOAD    x0, g_ctl
+        mov     x2, x21
+        mov     x3, x22
         MSG     "performSelectorInBackground:withObject:"
-9:      LEAVE
+        LEAVE
+
+// Background thread: git pull
+        .p2align 2
+_m_bg_pull:
+        ENTER   32
+        bl      _objc_autoreleasePoolPush
+        mov     x20, x0
+        ZBUF    0
+        mov     x0, sp
+        bl      _git_pull
+        mov     x1, sp
+        mov     x2, #1                          // summary: the last line
+        bl      _finish_op
+        mov     x0, sp
+        bl      _buf_free
+        mov     x0, x20
+        bl      _objc_autoreleasePoolPop
+        LEAVE
+
+// Background thread: git pull, then (if that worked) git push
+        .p2align 2
+_m_bg_sync:
+        ENTER   48
+        bl      _objc_autoreleasePoolPush
+        mov     x20, x0
+        ZBUF    0
+        ZBUF    24
+        mov     x0, sp
+        bl      _git_pull
+        cbnz    x0, 1f
+        add     x0, sp, #24
+        bl      _git_push
+        mov     x19, x0
+        mov     x0, sp                          // both outputs, for the tooltip
+        ldp     x1, x2, [sp, #24]
+        bl      _buf_put
+        mov     x0, sp
+        bl      _buf_terminate
+        mov     x0, x19
+1:      mov     x1, sp
+        mov     x2, #1
+        bl      _finish_op
+        mov     x0, sp
+        bl      _buf_free
+        add     x0, sp, #24
+        bl      _buf_free
+        mov     x0, x20
+        bl      _objc_autoreleasePoolPop
+        LEAVE
+
+// Background thread: git switch [--track] BRANCH     [name, remote?]
+        .p2align 2
+_m_bg_switch:
+        ENTER   32
+        mov     x19, x2
+        bl      _objc_autoreleasePoolPush
+        mov     x20, x0
+        ZBUF    0
+        mov     x0, x19
+        mov     x2, #1
+        MSG     "objectAtIndex:"
+        MSG     "boolValue"
+        and     x21, x0, #1
+        mov     x0, x19
+        mov     x2, #0
+        MSG     "objectAtIndex:"
+        MSG     "UTF8String"
+        mov     x1, x21
+        mov     x2, sp
+        bl      _git_switch
+        mov     x1, sp
+        mov     x2, #0                          // summary: "Switched to branch 'x'"
+        bl      _finish_op
+        mov     x0, sp
+        bl      _buf_free
+        mov     x0, x20
+        bl      _objc_autoreleasePoolPop
+        LEAVE
 
 // publish_github()     Publish Branch without an origin: ask for the name and
 // private / public, then gh repo create … --push on a background thread
@@ -3272,15 +3787,53 @@ _m_bg_publish:
         .p2align 2
 _m_bg_commit:
         ENTER   32
-        mov     x19, x2
+        mov     x19, x2                         // [message] or [message, paths]
         bl      _objc_autoreleasePoolPush
         mov     x20, x0
         ZBUF    0
         mov     x0, x19
+        mov     x2, #0
+        MSG     "objectAtIndex:"
         MSG     "UTF8String"
+        mov     x21, x0
+        mov     x0, x19
+        MSG     "count"
+        cmp     x0, #2
+        b.lo    1f
+        mov     x0, x19                         // just the checked files
+        mov     x2, #1
+        MSG     "objectAtIndex:"
+        mov     x22, x0
+        MSG     "count"
+        mov     x23, x0
+        lsl     x0, x23, #3
+        add     x0, x0, #8
+        bl      _malloc
+        mov     x24, x0
+        mov     x25, #0
+3:      cmp     x25, x23
+        b.hs    4f
+        mov     x0, x22
+        mov     x2, x25
+        MSG     "objectAtIndex:"
+        MSG     "UTF8String"
+        str     x0, [x24, x25, lsl #3]
+        add     x25, x25, #1
+        b       3b
+4:      mov     x0, x21
+        mov     x1, x24
+        mov     x2, x23
+        mov     x3, sp
+        bl      _git_commit_paths
+        mov     x21, x0
+        mov     x0, x24
+        bl      _free
+        mov     x0, x21
+        b       2f
+1:      mov     x0, x21                         // everything
         mov     x1, sp
         bl      _git_commit_all
-        mov     x1, sp
+2:      mov     x1, sp
         mov     x2, #0                          // summary: first line ("[main 1a2b3c] msg")
         bl      _finish_op
         mov     x0, sp
@@ -3366,19 +3919,32 @@ _m_op_done:
         LOAD    x0, g_msg_field                 // committed: clear the message box
         NSSTR   x2, ""
         MSG     "setString:"
-1:      cmp     x22, #2                         // pushed / published: workflows
-        b.lo    11f                             // start, watch them
-        bl      _ac_after_push
+1:      cmp     x22, #2                         // pushed / published / synced:
+        b.eq    10f                             // workflows start, watch them
+        cmp     x22, #3
+        b.eq    10f
+        cmp     x22, #5
+        b.ne    11f
+10:     bl      _ac_after_push
 11:     mov     x0, x20
         MSG     "length"
         cbnz    x0, 2f
-        NSSTR   x20, "Committed"
+        NSSTR   x20, "Committed"                // (git said nothing)
         cmp     x22, #1
         b.eq    2f
         NSSTR   x20, "Pushed"
         cmp     x22, #2
         b.eq    2f
         NSSTR   x20, "Published"
+        cmp     x22, #3
+        b.eq    2f
+        NSSTR   x20, "Pulled"
+        cmp     x22, #4
+        b.eq    2f
+        NSSTR   x20, "Synced"
+        cmp     x22, #5
+        b.eq    2f
+        NSSTR   x20, "Switched"
 2:      USTR    "✓ "
         mov     x2, x20
         MSG     "stringByAppendingString:"
@@ -3410,7 +3976,42 @@ Lod_tip:
         .p2align 2
 _auto_start:
         ENTER   16
-        LOAD    x9, g_auto
+        LOAD    x0, g_snap_switch               // --switch BRANCH ("origin/x": remote)
+        cbz     x0, 10f
+        bl      _nsstr_utf8
+        mov     x19, x0
+        NSSTR   x2, "origin/"
+        MSG     "hasPrefix:"
+        and     x1, x0, #1
+        mov     x0, x19
+        bl      _switch_branch                  // (opDone reports)
+        LEAVE
+10:     LOAD    x0, g_snap_newbranch            // --new-branch NAME
+        cbz     x0, 11f
+        bl      _nsstr_utf8
+        bl      _create_branch
+        bl      _auto_report
+        LEAVE
+11:     LOAD    x0, g_snap_discard              // --discard PATH (no question)
+        cbz     x0, 12f
+        bl      _nsstr_utf8
+        mov     x19, x0
+        bl      _row_of_path
+        tbnz    x0, #63, 13f
+        ADDR    x9, g_entries
+        ldr     x9, [x9]
+        add     x9, x9, x0, lsl #4
+        ldr     w1, [x9, #12]
+        mov     x0, x19
+        bl      _discard_file
+13:     bl      _auto_report
+        LEAVE
+12:     LOAD    x9, g_snap_fetch                // --fetch (fetchDone reports)
+        cbz     x9, 14f
+        mov     x0, #1
+        bl      _fetch_start
+        LEAVE
+14:     LOAD    x9, g_auto
         tbz     x9, #0, 1f
         LOAD    x0, g_auto_msg
         bl      _nsstr_utf8
@@ -3476,12 +4077,60 @@ _auto_report:
         STORE   xzr, g_op_kind
         bl      _m_push                         // commit done, now push
         LEAVE
-2:      LOAD    x0, g_changes_lbl
+2:      LOAD    x0, g_branch_lbl                // the branch, what Push would do,
+        MSG     "title"                         // the changes
+        MSG     "UTF8String"
+        bl      _puts
+        LOAD    x0, g_push_btn
+        MSG     "title"
+        MSG     "UTF8String"
+        bl      _puts
+        LOAD    x0, g_changes_lbl
         MSG     "stringValue"
         MSG     "UTF8String"
         bl      _puts
         mov     w0, #0
         bl      _exit
+
+// test_exclude()      --exclude PATH: uncheck that changed file
+        .p2align 2
+_test_exclude:
+        ENTER
+        LOAD    x0, g_snap_exclude
+        cbz     x0, 9f
+        bl      _nsstr_utf8
+        bl      _row_of_path
+        tbnz    x0, #63, 8f
+        mov     x1, x0
+        mov     x0, #0
+        bl      _set_checked
+        bl      _checks_changed
+        b       9f
+8:      CSTR    x0, "self-test: --exclude: no such changed file"
+        bl      _puts
+9:      LEAVE
+
+// i64 row_of_path(NSString *path)     its row in the file list, or -1
+        .p2align 2
+_row_of_path:
+        ENTER
+        mov     x19, x0
+        mov     x20, #0
+1:      LOAD    x9, g_count
+        cmp     x20, x9
+        b.hs    8f
+        mov     x0, x20
+        bl      _entry_path
+        mov     x2, x19
+        MSG     "isEqualToString:"
+        tst     w0, #0xff
+        b.ne    2f
+        add     x20, x20, #1
+        b       1b
+2:      mov     x0, x20
+        LEAVE
+8:      mov     x0, #-1
+        LEAVE
 
 // set_status(NSString *text, u64 colorIndex)
         .p2align 2
@@ -3517,6 +4166,778 @@ _set_busy:
         mov     x0, x19
         mov     x1, #COL_DIM
         bl      _set_status
+        LEAVE
+
+// ==================================================================== repository
+//
+// The file list's checkboxes (an unchecked file stays out of the commit, and
+// stays unchecked while it's changed) and its right-click menu, the branch
+// button's menu, and fetching: the active tab fetches when it's shown, when
+// Plumb comes to the front and every 3 minutes (not more than once a minute),
+// so the Push button can say how far behind the remote the branch is.
+
+// NSMenuItem *menu_add(NSMenu *menu, NSString *title, SEL action or 0)
+// (the controller is the target)
+        .p2align 2
+_menu_add:
+        ENTER
+        mov     x3, x2
+        mov     x2, x1
+        NSSTR   x4, ""
+        MSG     "addItemWithTitle:action:keyEquivalent:"
+        mov     x19, x0
+        LOAD    x2, g_ctl
+        MSG     "setTarget:"
+        mov     x0, x19
+        LEAVE
+
+// menu_sep(NSMenu *menu)
+        .p2align 2
+_menu_sep:
+        ENTER
+        mov     x19, x0
+        CLS     x0, NSMenuItem
+        MSG     "separatorItem"
+        mov     x2, x0
+        mov     x0, x19
+        MSG     "addItem:"
+        LEAVE
+
+// NSString *entry_path(u64 row)      the changed file in that row
+        .p2align 2
+_entry_path:
+        ADDR    x9, g_entries
+        ldr     x9, [x9]
+        add     x9, x9, x0, lsl #4
+        ldr     x0, [x9]
+        ldr     w1, [x9, #8]
+        b       _nsstr_bytes
+
+// i64 menu_row()     the row a right-click is about (else the selected one), or -1
+        .p2align 2
+_menu_row:
+        ENTER
+        LOAD    x0, g_table
+        MSG     "clickedRow"
+        tbz     x0, #63, 1f
+        LOAD    x0, g_table
+        MSG     "selectedRow"
+1:      LOAD    x9, g_count
+        cmp     x0, x9
+        b.lo    2f
+        mov     x0, #-1
+2:      LEAVE
+
+// NSMutableSet *excluded_set()     the unchecked files (made on first use)
+        .p2align 2
+_excluded_set:
+        ENTER
+        LOAD    x0, g_excluded
+        cbnz    x0, 9f
+        CLS     x0, NSMutableSet
+        MSG     "new"
+        STORE   x0, g_excluded
+9:      LEAVE
+
+// - tableView:setObjectValue:forTableColumn:row:      a checkbox was clicked
+        .p2align 2
+_m_set_cell:
+        ENTER
+        mov     x19, x3                         // its new state
+        mov     x20, x4
+        mov     x21, x5
+        LOAD    x9, g_table
+        cmp     x2, x9
+        b.ne    9f
+        LOAD    x9, g_col_chk
+        cmp     x20, x9
+        b.ne    9f
+        LOAD    x9, g_count
+        cmp     x21, x9
+        b.hs    9f
+        LOAD    x9, g_busy                      // (not while committing)
+        cbnz    x9, 9f
+        mov     x0, x19
+        MSG     "boolValue"
+        and     x0, x0, #1
+        mov     x1, x21
+        bl      _set_checked
+        bl      _checks_changed
+9:      LEAVE
+
+// set_checked(u64 on, u64 row)
+        .p2align 2
+_set_checked:
+        ENTER
+        mov     x19, x0
+        mov     x20, x1
+        mov     x0, x20
+        bl      _entry_path
+        mov     x21, x0
+        bl      _excluded_set
+        mov     x2, x21
+        cbz     x19, 1f
+        MSG     "removeObject:"
+        b       2f
+1:      MSG     "addObject:"
+2:      CLS     x0, NSNumber
+        mov     x2, x19
+        MSG     "numberWithBool:"
+        mov     x3, x0
+        LOAD    x0, g_checks
+        mov     x2, x20
+        MSG     "replaceObjectAtIndex:withObject:"
+        LEAVE
+
+// checks_changed()      the label, the Commit button, the list
+        .p2align 2
+_checks_changed:
+        ENTER
+        bl      _update_changes_label
+        LOAD    x9, g_busy
+        cbnz    x9, 1f
+        bl      _commit_count
+        cmp     x0, #0
+        cset    x2, ne
+        LOAD    x0, g_commit_btn
+        MSG     "setEnabled:"
+1:      LOAD    x0, g_table
+        mov     x2, #1
+        MSG     "setNeedsDisplay:"
+        LEAVE
+
+// - fileCheckAll: / fileUncheckAll:      right-click menu
+        .p2align 2
+_m_file_check_all:
+        mov     x0, #1
+        b       _check_all
+        .p2align 2
+_m_file_uncheck_all:
+        mov     x0, #0
+        b       _check_all
+        .p2align 2
+_check_all:
+        ENTER
+        mov     x19, x0
+        LOAD    x9, g_busy
+        cbnz    x9, 9f
+        mov     x20, #0
+1:      LOAD    x9, g_count
+        cmp     x20, x9
+        b.hs    2f
+        mov     x0, x19
+        mov     x1, x20
+        bl      _set_checked
+        add     x20, x20, #1
+        b       1b
+2:      bl      _checks_changed
+9:      LEAVE
+
+// - fileOpen:      Open in Editor: the Explorer, with that file
+        .p2align 2
+_m_file_open:
+        ENTER
+        bl      _menu_row
+        tbnz    x0, #63, 8f
+        bl      _entry_path
+        mov     x19, x0
+        mov     x0, #1
+        bl      _set_mode
+        LOAD    x0, g_explorer
+        mov     x1, x19
+        bl      _ex_open
+        LOAD    x0, g_explorer
+        bl      _ex_file
+        cbz     x0, 8f
+        mov     x2, x19
+        MSG     "isEqualToString:"
+        tst     w0, #0xff
+        b.eq    8f                              // (a deleted file)
+        LOAD    x0, g_explorer
+        bl      _ex_focus
+        LEAVE
+8:      bl      _NSBeep
+        LEAVE
+
+// - fileReveal:      Reveal in Finder
+        .p2align 2
+_m_file_reveal:
+        ENTER
+        bl      _menu_row
+        tbnz    x0, #63, 9f
+        bl      _entry_path
+        mov     x19, x0
+        bl      _git_root
+        bl      _nsstr_utf8
+        mov     x2, x19
+        MSG     "stringByAppendingPathComponent:"
+        mov     x19, x0
+        CLS     x0, NSWorkspace
+        MSG     "sharedWorkspace"
+        mov     x2, x19
+        NSSTR   x3, ""
+        MSG     "selectFile:inFileViewerRootedAtPath:"
+9:      LEAVE
+
+// - fileDiscard:      Discard Changes… (asks first)
+        .p2align 2
+_m_file_discard:
+        ENTER
+        bl      _repo_ready
+        cbz     x0, 9f
+        bl      _menu_row
+        tbnz    x0, #63, 9f
+        mov     x19, x0
+        ADDR    x9, g_entries
+        ldr     x9, [x9]
+        add     x9, x9, x19, lsl #4
+        ldr     w20, [x9, #12]                  // its status letter
+        mov     x0, x19
+        bl      _entry_path
+        mov     x21, x0
+        cmp     w20, #'C'
+        b.ne    1f
+        USTR    "Resolve the conflict first: edit the file (Open in Editor), then commit it."
+        mov     x1, #COL_ERR
+        bl      _set_status
+        b       9f
+1:      CLS     x0, NSAlert
+        MSG     "new"
+        mov     x22, x0
+        USTR    "Discard the changes to “"
+        mov     x23, x0
+        mov     x0, x21
+        MSG     "lastPathComponent"
+        mov     x2, x0
+        mov     x0, x23
+        MSG     "stringByAppendingString:"
+        mov     x23, x0
+        USTR    "”?"
+        mov     x2, x0
+        mov     x0, x23
+        MSG     "stringByAppendingString:"
+        mov     x2, x0
+        mov     x0, x22
+        MSG     "setMessageText:"
+        NSSTR   x2, "Its changes are lost for good: this can't be undone."
+        cmp     w20, #'U'
+        b.ne    2f
+        NSSTR   x2, "It's a new file: it goes to the Trash."
+2:      cmp     w20, #'A'
+        b.ne    3f
+        NSSTR   x2, "It's a new file: git forgets it, and it goes to the Trash."
+3:      mov     x0, x22
+        MSG     "setInformativeText:"
+        mov     x0, x22
+        NSSTR   x2, "Discard Changes"
+        MSG     "addButtonWithTitle:"
+        mov     x0, x22
+        NSSTR   x2, "Cancel"
+        MSG     "addButtonWithTitle:"
+        mov     x0, x22
+        MSG     "runModal"
+        mov     x23, x0
+        MSGTO   x22, "release"
+        cmp     x23, #1000
+        b.ne    9f
+        mov     x0, x21
+        mov     x1, x20
+        bl      _discard_file
+9:      LEAVE
+
+// i64 discard_file(NSString *path, u64 code)     restore it from HEAD, or
+// (a new file) trash it; says what happened in the status line
+        .p2align 2
+_discard_file:
+        ENTER   32
+        mov     x19, x0
+        mov     x20, x1
+        ZBUF    0
+        cmp     x20, #'U'
+        b.eq    2f
+        mov     x0, x19
+        MSG     "fileSystemRepresentation"
+        mov     x1, x20
+        mov     x2, sp
+        bl      _git_discard
+        cbnz    x0, Ldf_git
+        cmp     x20, #'A'
+        b.ne    3f
+2:      bl      _git_root                       // a new file: to the Trash
+        bl      _nsstr_utf8
+        mov     x2, x19
+        MSG     "stringByAppendingPathComponent:"
+        mov     x2, x0
+        CLS     x0, NSURL
+        MSG     "fileURLWithPath:"
+        mov     x2, x0
+        CLS     x0, NSFileManager
+        MSG     "defaultManager"
+        mov     x3, #0
+        mov     x4, #0
+        MSG     "trashItemAtURL:resultingItemURL:error:"
+        tst     w0, #0xff
+        b.ne    3f
+        USTR    "Couldn't move the file to the Trash."
+        mov     x1, #COL_ERR
+        bl      _set_status
+        mov     x21, #1
+        b       8f
+3:      USTR    "✓ Discarded the changes to "
+        mov     x21, x0
+        mov     x0, x19
+        MSG     "lastPathComponent"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "stringByAppendingString:"
+        mov     x1, #COL_OK
+        bl      _set_status
+        mov     x21, #0
+        b       8f
+Ldf_git:
+        mov     x21, x0
+        mov     x0, sp
+        mov     x1, x21
+        mov     x2, #0
+        bl      _git_summary
+        bl      _nsstr_bytes
+        mov     x1, #COL_ERR
+        bl      _set_status
+8:      mov     x0, #1
+        bl      _refresh
+        mov     x0, sp
+        bl      _buf_free
+        mov     x0, x21
+        LEAVE
+
+// - branchMenu:      the branch button, ⌘B: local branches (the current one
+// checked), remote ones without a local branch yet, New Branch…
+        .p2align 2
+_m_branch_menu:
+        ENTER   64                              // [sp] current branch   [sp + 24] list
+        bl      _repo_ready
+        cbz     x0, 9f
+        LOAD    x9, g_mode                      // the button is in Source Control
+        cbz     x9, 1f
+        mov     x0, #0
+        bl      _set_mode
+1:      ZBUF    0
+        ZBUF    24
+        mov     x0, sp
+        bl      _git_branch
+        ldp     x0, x1, [sp]
+        bl      _nsstr_bytes
+        mov     x22, x0                         // the current branch
+        CLS     x0, NSMenu
+        MSG     "new"
+        mov     x19, x0
+        mov     x2, #0
+        MSG     "setAutoenablesItems:"
+        CLS     x0, NSMutableSet
+        MSG     "set"
+        mov     x21, x0                         // local names
+        mov     x0, x19
+        NSSTR   x1, "Branches"
+        mov     x2, #0
+        bl      _menu_add
+        mov     x2, #0
+        MSG     "setEnabled:"
+        mov     x0, #0                          // local branches
+        add     x1, sp, #24
+        bl      _git_branches
+        mov     x23, #0                         // remote items so far
+        mov     x24, #0                         // 0: local, 1: remote
+Lbm_list:
+        ldp     x25, x26, [sp, #24]
+        add     x26, x25, x26                   // end
+Lbm_line:
+        cmp     x25, x26
+        b.hs    Lbm_next
+        mov     x0, x25
+        mov     w1, #10
+        sub     x2, x26, x25
+        bl      _memchr
+        cbnz    x0, 1f
+        mov     x0, x26
+1:      mov     x27, x0                         // the line's end
+        sub     x1, x27, x25
+        cbz     x1, 5f
+        mov     x0, x25
+        bl      _nsstr_bytes
+        mov     x28, x0                         // the branch's name
+        cbnz    x24, 2f
+        mov     x0, x21                         // local
+        mov     x2, x28
+        MSG     "addObject:"
+        b       4f
+2:      mov     x0, x28                         // remote: not origin/HEAD, and
+        NSSTR   x2, "/HEAD"                     // not one with a local branch
+        MSG     "hasSuffix:"
+        tst     w0, #0xff
+        b.ne    5f
+        mov     x0, x28
+        NSSTR   x2, "/"
+        MSG     "rangeOfString:"
+        add     x2, x0, #1
+        mov     x0, x28
+        MSG     "substringFromIndex:"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "containsObject:"
+        tst     w0, #0xff
+        b.ne    5f
+        cbnz    x23, 3f                         // the first one: a heading
+        mov     x0, x19
+        bl      _menu_sep
+        mov     x0, x19
+        NSSTR   x1, "Remote branches"
+        mov     x2, #0
+        bl      _menu_add
+        mov     x2, #0
+        MSG     "setEnabled:"
+3:      add     x23, x23, #1
+4:      mov     x0, x19
+        mov     x1, x28
+        SEL     x2, "branchPick:"
+        bl      _menu_add
+        mov     x20, x0
+        mov     x2, x28
+        MSG     "setRepresentedObject:"
+        mov     x0, x20
+        mov     x2, x24
+        MSG     "setTag:"
+        cbnz    x24, 5f
+        mov     x0, x28
+        mov     x2, x22
+        MSG     "isEqualToString:"
+        tst     w0, #0xff
+        b.eq    5f
+        mov     x0, x20                         // the current one
+        mov     x2, #1
+        MSG     "setState:"
+5:      add     x25, x27, #1
+        b       Lbm_line
+Lbm_next:
+        cbnz    x24, Lbm_end
+        mov     x24, #1                         // now the remote branches
+        add     x0, sp, #24
+        bl      _buf_clear
+        mov     x0, #1
+        add     x1, sp, #24
+        bl      _git_branches
+        b       Lbm_list
+Lbm_end:
+        mov     x0, x19
+        bl      _menu_sep
+        USTR    "New Branch…"
+        mov     x1, x0
+        mov     x0, x19
+        SEL     x2, "newBranch:"
+        bl      _menu_add
+        mov     x0, x19                         // under the branch button
+        mov     x2, #0
+        FLOAT   d0, 0
+        FLOAT   d1, -4
+        LOAD    x3, g_branch_lbl
+        MSG     "popUpMenuPositioningItem:atLocation:inView:"
+        MSGTO   x19, "release"
+        mov     x0, sp
+        bl      _buf_free
+        add     x0, sp, #24
+        bl      _buf_free
+9:      LEAVE
+
+// - branchPick:(NSMenuItem *)item      switch to that branch
+        .p2align 2
+_m_branch_pick:
+        ENTER
+        mov     x19, x2
+        mov     x0, x19
+        MSG     "state"
+        cbnz    x0, 9f                          // the current one
+        mov     x0, x19
+        MSG     "tag"
+        mov     x20, x0
+        mov     x0, x19
+        MSG     "representedObject"
+        mov     x1, x20
+        bl      _switch_branch
+9:      LEAVE
+
+// switch_branch(NSString *name, u64 remote)      git switch, in the background
+        .p2align 2
+_switch_branch:
+        ENTER   16
+        mov     x19, x0
+        mov     x20, x1
+        bl      _repo_ready
+        cbz     x0, 9f
+        CLS     x0, NSNumber
+        mov     x2, x20
+        MSG     "numberWithBool:"
+        str     x0, [sp, #8]
+        str     x19, [sp]
+        CLS     x0, NSArray
+        mov     x2, sp
+        mov     x3, #2
+        MSG     "arrayWithObjects:count:"
+        mov     x21, x0
+        mov     x9, #6
+        STORE   x9, g_op_kind
+        USTR    "Switching to "
+        mov     x2, x19
+        MSG     "stringByAppendingString:"
+        mov     x22, x0
+        USTR    "…"
+        mov     x2, x0
+        mov     x0, x22
+        MSG     "stringByAppendingString:"
+        bl      _set_busy
+        LOAD    x0, g_ctl
+        SEL     x2, "bgSwitch:"
+        mov     x3, x21
+        MSG     "performSelectorInBackground:withObject:"
+9:      LEAVE
+
+// - newBranch:      New Branch… (⇧⌘N, the branch menu): a name, git switch -c
+        .p2align 2
+_m_new_branch:
+        ENTER   48
+        bl      _repo_ready
+        cbz     x0, 9f
+        ZBUF    0
+        mov     x0, sp
+        bl      _git_branch
+        ldp     x0, x1, [sp]
+        bl      _nsstr_bytes
+        mov     x19, x0
+        mov     x0, sp
+        bl      _buf_free
+        USTR    "It starts from "
+        mov     x2, x19
+        MSG     "stringByAppendingString:"
+        mov     x19, x0
+        USTR    ", and takes your uncommitted changes with it."
+        mov     x2, x0
+        mov     x0, x19
+        MSG     "stringByAppendingString:"
+        mov     x1, x0
+        NSSTR   x0, "New Branch"
+        NSSTR   x2, ""
+        NSSTR   x3, "Create"
+        NSSTR   x4, "Cancel"
+        mov     x5, #0
+        add     x6, sp, #32
+        bl      _prompt_text
+        cbnz    x0, 9f
+        ldr     x0, [sp, #32]
+        MSG     "length"
+        cbz     x0, 9f
+        ldr     x0, [sp, #32]
+        bl      _create_branch
+9:      LEAVE
+
+// create_branch(NSString *name)      git switch -c NAME (quick: right here);
+// spaces in the name become dashes
+        .p2align 2
+_create_branch:
+        ENTER   32
+        NSSTR   x2, " "
+        NSSTR   x3, "-"
+        MSG     "stringByReplacingOccurrencesOfString:withString:"
+        mov     x19, x0
+        ZBUF    0
+        mov     x0, x19
+        MSG     "UTF8String"
+        mov     x1, sp
+        bl      _git_new_branch
+        mov     x20, x0
+        mov     x0, sp
+        mov     x1, x20
+        mov     x2, #0
+        bl      _git_summary
+        bl      _nsstr_bytes
+        mov     x21, x0
+        mov     x1, #COL_ERR
+        cbnz    x20, 1f
+        USTR    "✓ "
+        mov     x2, x21
+        MSG     "stringByAppendingString:"
+        mov     x21, x0
+        mov     x1, #COL_OK
+1:      mov     x0, x21
+        bl      _set_status
+        mov     x0, #1
+        bl      _refresh
+        mov     x0, sp
+        bl      _buf_free
+        LEAVE
+
+// ---------------------------------------------------------- fetching
+
+// fetch_auto()     a tab was shown, Plumb came to the front, ⌘R, the timer:
+// fetch, unless this tab did in the last minute
+        .globl  _fetch_auto
+        .p2align 2
+_fetch_auto:
+        mov     x0, #0
+        b       _fetch_start
+
+// - fetch:      Repository > Fetch (⇧⌘T): now, and say how it went
+        .p2align 2
+_m_fetch:
+        mov     x0, #1
+        b       _fetch_start
+
+// fetch_start(u64 manual)      git fetch for the active tab, in the background
+        .p2align 2
+_fetch_start:
+        ENTER   16
+        mov     x19, x0
+        bl      _is_test_mode                   // (tests: only when asked to)
+        cbz     x0, 1f
+        cbz     x19, 9f
+1:      LOAD    x9, g_tab_root
+        cbz     x9, 8f
+        LOAD    x9, g_norepo
+        cbnz    x9, 8f
+        LOAD    x9, g_fetching
+        cbnz    x9, 8f
+        LOAD    x9, g_busy
+        cbnz    x9, 8f
+        bl      _CFAbsoluteTimeGetCurrent
+        str     d0, [sp]
+        cbnz    x19, 2f
+        ADDR    x9, g_fetch_last                // fetched in the last minute?
+        ldr     d1, [x9]
+        fsub    d2, d0, d1
+        FLOAT   d3, 60
+        fcmp    d2, d3
+        b.lt    9f
+2:      ldr     d0, [sp]
+        ADDR    x9, g_fetch_last
+        str     d0, [x9]
+        mov     x9, #1
+        STORE   x9, g_fetching
+        STORE   x19, g_fetch_manual
+        cbz     x19, 3f
+        USTR    "Fetching…"
+        mov     x1, #COL_DIM
+        bl      _set_status
+3:      bl      _git_root
+        bl      _nsstr_utf8
+        mov     x3, x0
+        LOAD    x0, g_ctl
+        SEL     x2, "fetchBg:"
+        MSG     "performSelectorInBackground:withObject:"
+        b       9f
+8:      cbz     x19, 9f
+        bl      _NSBeep
+9:      LEAVE
+
+// - fetchBg:(NSString *root)      background: git fetch -> fetchDone:
+// [root, status, output]
+        .p2align 2
+_m_fetch_bg:
+        ENTER   48
+        mov     x19, x2
+        bl      _objc_autoreleasePoolPush
+        mov     x20, x0
+        ZBUF    0
+        mov     x0, x19
+        MSG     "UTF8String"
+        mov     x1, sp
+        bl      _git_fetch
+        mov     x21, x0
+        str     x19, [sp, #24]
+        CLS     x0, NSNumber
+        mov     x2, x21
+        MSG     "numberWithLongLong:"
+        str     x0, [sp, #32]
+        ldp     x0, x1, [sp]
+        bl      _nsstr_bytes
+        str     x0, [sp, #40]
+        CLS     x0, NSArray
+        add     x2, sp, #24
+        mov     x3, #3
+        MSG     "arrayWithObjects:count:"
+        mov     x3, x0
+        LOAD    x0, g_ctl
+        SEL     x2, "fetchDone:"
+        mov     x4, #0
+        MSG     "performSelectorOnMainThread:withObject:waitUntilDone:"
+        mov     x0, sp
+        bl      _buf_free
+        mov     x0, x20
+        bl      _objc_autoreleasePoolPop
+        LEAVE
+
+// - fetchDone:      main thread: the counts again (if that tab is still the
+// active one); a fetch that was asked for says how it went
+        .p2align 2
+_m_fetch_done:
+        ENTER
+        mov     x19, x2
+        STORE   xzr, g_fetching
+        LOAD    x20, g_fetch_manual
+        STORE   xzr, g_fetch_manual
+        LOAD    x9, g_tab_root
+        cbz     x9, 9f
+        mov     x0, x19
+        mov     x2, #0
+        MSG     "objectAtIndex:"
+        mov     x21, x0
+        bl      _git_root
+        bl      _nsstr_utf8
+        mov     x2, x21
+        MSG     "isEqualToString:"
+        tst     w0, #0xff
+        b.eq    9f                              // another tab by now
+        cbz     x20, 3f
+        mov     x0, x19
+        mov     x2, #1
+        MSG     "objectAtIndex:"
+        MSG     "longLongValue"
+        cbnz    x0, 2f
+        USTR    "✓ Fetched"
+        mov     x1, #COL_OK
+        bl      _set_status
+        b       3f
+2:      USTR    "Fetch failed (hover for git's output)"
+        mov     x1, #COL_ERR
+        bl      _set_status
+        mov     x0, x19
+        mov     x2, #2
+        MSG     "objectAtIndex:"
+        mov     x2, x0
+        LOAD    x0, g_status_lbl
+        MSG     "setToolTip:"
+3:      LOAD    x9, g_busy
+        cbnz    x9, 4f
+        mov     x0, #1                          // ahead / behind, as of now
+        bl      _refresh
+4:      LOAD    x9, g_snap_fetch                // self-test: print, exit
+        cbz     x9, 9f
+        bl      _auto_report
+9:      LEAVE
+
+// fetch_launch()      every 3 minutes: fetch_auto
+        .globl  _fetch_launch
+        .p2align 2
+_fetch_launch:
+        ENTER
+        LOAD    x0, g_ctl
+        SEL     x2, "fetchTick:"
+        mov     x3, #0
+        FLOAT   d0, 180
+        MSG     "performSelector:withObject:afterDelay:"
+        LEAVE
+
+        .p2align 2
+_m_fetch_tick:
+        ENTER
+        bl      _fetch_launch
+        bl      _fetch_auto
         LEAVE
 
 // ==================================================================== watching
@@ -4193,7 +5614,19 @@ g_act_mark:             .quad 0
 g_init_btn:             .quad 0
 g_explorer:             .quad 0         // PlumbExplorer (explorer.s)
 g_push_kind:            .quad 0         // git_can_push
-g_push_title:           .quad 0         // 1: the button says Publish Branch
+g_push_title:           .quad 0         // NSString: the Push button's title now
+g_counts:               .space 24       // git_can_push: ahead, behind, has upstream
+g_col_chk:              .quad 0         // the file list's checkbox column
+g_checks:               .quad 0         // NSMutableArray: each row checked? (NSNumber)
+g_excluded:             .quad 0         // NSMutableSet: unchecked paths (still changed)
+g_fetch_last:           .double 0       // when this tab last fetched
+g_fetching:             .quad 0         // a fetch is running (any tab)
+g_fetch_manual:         .quad 0         //   asked for (Repository > Fetch)
+g_snap_exclude:         .quad 0         // --exclude PATH
+g_snap_switch:          .quad 0         // --switch BRANCH
+g_snap_newbranch:       .quad 0         // --new-branch NAME
+g_snap_discard:         .quad 0         // --discard PATH
+g_snap_fetch:           .quad 0         // --fetch
 Lzero:                  .quad 0
 
 // Per tab (tabs.s swaps these). Views are per tab too: each tab has its own
@@ -4242,6 +5675,11 @@ Ltab_vars:
         .quad   g_explorer, 8
         .quad   g_push_kind, 8
         .quad   g_push_title, 8
+        .quad   g_counts, 24
+        .quad   g_col_chk, 8
+        .quad   g_checks, 8
+        .quad   g_excluded, 8
+        .quad   g_fetch_last, 8
 Ltab_vars_end:
 
         .section __DATA,__objc_imageinfo,regular,no_dead_strip
