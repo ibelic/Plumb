@@ -23,4 +23,9 @@ Claude manages versions and releases; the user commits and pushes.
   `gh run list --repo ibelic/Plumb` and `gh release list --repo ibelic/Plumb`.
 - Builds are ad-hoc signed, not notarized (no Developer ID); they target
   macOS 13+ (`LSMinimumSystemVersion`, also passed to clang by the Makefile).
+- Installed copies update themselves (update.s) from the latest release:
+  keep the assets named `Plumb-X.Y.Z.zip` and `Plumb-X.Y.Z.zip.sha256`, the
+  tag `vX.Y.Z`, the bundle id `local.plumb` and `PlumbUpdateURL` in
+  Info.plist, or installed copies stop updating. Test the updater with
+  `--update-test` (README, "Good to know") before changing it.
 - Built files (`plumb`, `Plumb.app`, `dist/`) are in `.gitignore`, not in git.

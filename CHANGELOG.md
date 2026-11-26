@@ -2,6 +2,13 @@
 
 Each version's section is the text of its GitHub release.
 
+## 0.3.0 — 2026-11-26
+
+- **Plumb updates itself.** Plumb → **Check for Updates…**, and a daily check (switch it off with **Check for Updates Automatically**). A new version is offered with its release notes; **Install and Relaunch** downloads it, checks it (checksum, version, signature), then swaps the app and reopens it with your tabs as they were. The old version goes to the Trash.
+- Updates don't need Open Anyway again. This version is the last one to install by hand.
+- Releases also include `Plumb-<version>.zip.sha256`, which the updater uses.
+- The active tab stands out more: tinted with the accent color, with an accent bar along its bottom.
+
 ## 0.2.0 — 2026-11-26
 
 - **Explorer** (⇧⌘E, in the new activity bar on the left): the folder's files as a tree, colored by git status, with ignored files dimmed. New file, new folder, rename, move to Trash, reveal in Finder.

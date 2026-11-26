@@ -247,10 +247,17 @@ Lm_arg:
 52:     mov     x0, x22                         // --init (self-test: Initialize Repository)
         CSTR    x1, "--init"
         bl      _strcmp
-        cbnz    w0, 5f
+        cbnz    w0, 53f
         LOAD    x9, g_auto
         orr     x9, x9, #4
         STORE   x9, g_auto
+        b       Lm_arg_next
+53:     mov     x0, x22                         // --update-test FEED_URL (self-test, update.s)
+        CSTR    x1, "--update-test"
+        bl      _strcmp
+        cbnz    w0, 5f
+        bl      Lm_value
+        STORE   x0, _g_upd_test
         b       Lm_arg_next
 5:      mov     x0, x22
         CSTR    x1, "-psn_"                     // Finder's process serial number
@@ -352,14 +359,19 @@ Lm_arg_done:
         bl      _build_menu
         bl      _theme_init
         bl      _tab_state_init
-        bl      _is_test_mode
+        LOAD    x9, _g_upd_test                 // self-test: no window, just the update
+        cbz     x9, 0f
+        bl      _upd_test_start
+        b       5f
+0:      bl      _is_test_mode
         cbnz    x0, 6f
         bl      _session_restore                // last session's tabs (or a folder picker)
         LOAD    x9, g_tabstest
         cbz     x9, 7f
         bl      _tabs_test_start                // self-test: drive the tabs, then quit
         b       5f
-7:      LOAD    x0, g_app
+7:      bl      _upd_launch                     // updates: the daily check (update.s)
+        LOAD    x0, g_app
         mov     x2, #1
         MSG     "activateIgnoringOtherApps:"
         b       5f
@@ -431,6 +443,8 @@ _make_controller:
         bl      _ac_register
         mov     x0, x20                         // + window tabs and the session (tabs.s)
         bl      _tabs_register
+        mov     x0, x20                         // + updates (update.s)
+        bl      _upd_register
         mov     x0, x20
         bl      _objc_registerClassPair
         mov     x0, x20
@@ -466,6 +480,8 @@ _build_menu:
         mov     x2, x21
         MSG     "setSubmenu:"
         MENUITEM x21, "About Plumb", "orderFrontStandardAboutPanel:", ""   // (the version)
+        mov     x0, x21                         // Check for Updates… (update.s)
+        bl      _upd_menu
         CLS     x0, NSMenuItem
         MSG     "separatorItem"
         mov     x2, x0
@@ -3612,6 +3628,8 @@ _is_test_mode:
         LOAD    x9, g_auto
         orr     x0, x0, x9
         LOAD    x9, g_watchlog
+        orr     x0, x0, x9
+        LOAD    x9, _g_upd_test
         orr     x0, x0, x9
         ret
 

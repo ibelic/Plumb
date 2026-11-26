@@ -638,9 +638,9 @@ _strip_build:
         mov     x21, x0
         mov     x2, #4                          // NSLineBreakByTruncatingTail
         MSG     "setLineBreakMode:"
-        CLS     x0, NSFont                      // active: medium weight, label color
+        CLS     x0, NSFont                      // active: semibold, label color
         FLOAT   d0, 12
-        ADDR    x9, Lweight_medium
+        ADDR    x9, Lweight_semibold
         ldr     d1, [x9]
         MSG     "systemFontOfSize:weight:"
         str     x0, [sp]
@@ -984,8 +984,8 @@ _badge_width:
 _m_strip_resize:
         b       _strip_layout
 
-// - drawRect:  (PlumbTabItem) a rounded highlight behind the active tab, the
-// name, and the changed-files badge
+// - drawRect:  (PlumbTabItem) the name and the changed-files badge; the active
+// tab tinted with the accent color, with an accent bar along its bottom
         .p2align 2
 _m_item_draw:
         ENTER   64
@@ -1001,13 +1001,30 @@ _m_item_draw:
         cmp     x20, x9
         cset    x21, eq
         cbz     x21, 1f
-        CLS     x0, NSColor
-        MSG     "quaternaryLabelColor"
+        CLS     x0, NSColor                     // the active tab: tinted with the
+        MSG     "controlAccentColor"            // accent color ...
+        ADDR    x9, Ltab_tint
+        ldr     d0, [x9]
+        MSG     "colorWithAlphaComponent:"
         MSG     "setFill"
         ldp     d0, d1, [sp]
         ldp     d2, d3, [sp, #16]
         fmov    d4, #6.0
         fmov    d5, #6.0
+        CLS     x0, NSBezierPath
+        MSG     "bezierPathWithRoundedRect:xRadius:yRadius:"
+        MSG     "fill"
+        CLS     x0, NSColor                     // ... with an accent bar along its bottom
+        MSG     "controlAccentColor"
+        MSG     "setFill"
+        FLOAT   d0, 8
+        movi    d1, #0
+        ldr     d2, [sp, #16]
+        FLOAT   d4, 16
+        fsub    d2, d2, d4
+        fmov    d3, #2.0
+        fmov    d4, #1.0
+        fmov    d5, #1.0
         CLS     x0, NSBezierPath
         MSG     "bezierPathWithRoundedRect:xRadius:yRadius:"
         MSG     "fill"
@@ -2143,6 +2160,7 @@ _tt_name:
 Lweight_medium:         .double 0.23    // NSFontWeightMedium
 Lweight_semibold:       .double 0.3     // NSFontWeightSemibold
 Lbadge_dim:             .double 0.55    // a background tab's badge
+Ltab_tint:              .double 0.22    // the active tab's accent tint
 
 // The ? popover: "#HEADING", or "keys<tab>what they do"
 Lhelp:
@@ -2176,6 +2194,7 @@ Lhelp:
         .ascii  "↻\tCheck GitHub now\n"
         .ascii  "#GENERAL\n"
         .ascii  "?   or   ⇧⌘?\tThese shortcuts\n"
+        .ascii  "Plumb menu\tCheck for Updates… (it also checks once a day)\n"
         .asciz  "⌘Q\tQuit; tabs, layout and messages are kept\n"
 
         .section __DATA,__const                 // the key monitor (a global block)

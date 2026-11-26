@@ -1,8 +1,10 @@
 # Every push to main builds Plumb and runs its tests. When the version in
 # bundle/Info.plist has no GitHub release yet, it also packages Plumb.app
-# (make dist: a .dmg and a .zip) and publishes release v<version>, with that
-# version's section of CHANGELOG.md as the release notes. So a release is
-# made by bumping the version (and adding its CHANGELOG section) and pushing.
+# (make dist: a .dmg, and a .zip with its SHA-256 for Plumb's own updater) and
+# publishes release v<version>, with that version's section of CHANGELOG.md as
+# the release notes. So a release is made by bumping the version (and adding
+# its CHANGELOG section) and pushing. The updater (update.s) relies on the
+# asset names: Plumb-<version>.zip and Plumb-<version>.zip.sha256.
 
 name: Release
 
@@ -64,9 +66,11 @@ jobs:
           **Install:** download the `.dmg` below, open it and drag Plumb to Applications. Needs an Apple Silicon Mac with macOS 13 or later.
 
           Plumb isn't notarized by Apple, so macOS blocks its first launch. Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to the message about Plumb (only once). Or run `xattr -dr com.apple.quarantine /Applications/Plumb.app` in Terminal.
+
+          **Update:** Plumb 0.3.0 and later update themselves (**Plumb → Check for Updates…**, or the daily check).
           EOF
           gh release create "v$VERSION" \
-            "dist/Plumb-$VERSION.dmg" "dist/Plumb-$VERSION.zip" \
+            "dist/Plumb-$VERSION.dmg" "dist/Plumb-$VERSION.zip" "dist/Plumb-$VERSION.zip.sha256" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "Plumb $VERSION" \

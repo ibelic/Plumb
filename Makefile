@@ -2,13 +2,13 @@
 #
 #   make            build ./plumb
 #   make app        build Plumb.app (double-click it, pick a repository)
-#   make dist       Plumb.app as dist/Plumb-<version>.dmg and .zip (for a release)
+#   make dist       Plumb.app as dist/Plumb-<version>.dmg, .zip and .zip.sha256 (a release)
 #   make version    print the version (bundle/Info.plist)
 #   make icon       redraw icon/AppIcon.icns (and icon/AppIcon.png) from icon/make_icon.m
 #   make test       run the unit tests
 #   ./plumb DIR     open the git repository containing DIR
 
-SRCS = main.s tabs.s explorer.s actions.s git.s diff.s ghlog.s syntax.s markdown.s buf.s
+SRCS = main.s tabs.s explorer.s update.s actions.s git.s diff.s ghlog.s syntax.s markdown.s buf.s
 INCS = macros.inc theme.inc
 LIBS = -framework Cocoa -framework CoreServices -lobjc
 # The Info.plist is also linked into the binary, so ./plumb has the app's
@@ -38,6 +38,7 @@ dist: app
 	rm -rf $(DIST) $(TMP)/dmg
 	mkdir -p $(DIST) $(TMP)/dmg
 	ditto -c -k --norsrc --noextattr --noqtn --keepParent Plumb.app $(DIST)/Plumb-$(VERSION).zip
+	shasum -a 256 $(DIST)/Plumb-$(VERSION).zip | cut -d ' ' -f 1 > $(DIST)/Plumb-$(VERSION).zip.sha256
 	ditto --norsrc --noextattr --noqtn Plumb.app $(TMP)/dmg/Plumb.app
 	ln -s /Applications $(TMP)/dmg/Applications
 	for i in 1 2 3; do \
