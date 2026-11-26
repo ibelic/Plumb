@@ -486,10 +486,11 @@ _git_push:
         bl      _git_run
         LEAVE
 
-// u64 git_can_push(void)    1 if Push has something to send: commits the
-// upstream doesn't have yet or, with no upstream, a branch that has a commit
-// and an origin to publish it to (what git_push's push -u origin HEAD needs).
-// Detached HEAD, no commits yet or no origin: 0.
+// u64 git_can_push(void)    what Push can do:
+//   1  push: commits the upstream doesn't have yet
+//   2  publish the branch to origin (no upstream yet: push -u origin HEAD)
+//   3  publish it to a new GitHub repository (no upstream, no origin)
+//   0  nothing: up to date, detached HEAD, or no commit yet
         .globl  _git_can_push
         .p2align 2
 _git_can_push:
@@ -532,8 +533,8 @@ _git_can_push:
         ldrb    w9, [x9]
         cmp     w9, #'r'
         b.ne    9f
-        add     x0, sp, #64                     // and somewhere to push it
-        bl      _buf_clear
+        add     x0, sp, #64                     // publish it: to origin, or (none
+        bl      _buf_clear                      // yet) to a new GitHub repository
         ARG     0, "git"
         ARG     1, "remote"
         ARG     2, "get-url"
@@ -544,10 +545,226 @@ _git_can_push:
         mov     x2, #0
         bl      _git_run
         cmp     x0, #0
-        cset    x19, eq
+        mov     x19, #2
+        mov     x9, #3
+        csel    x19, x19, x9, eq
 9:      add     x0, sp, #64
         bl      _buf_free
         mov     x0, x19
+        LEAVE
+
+// i64 git_init(buf *out)     git init in the root: on branch main, unless
+// init.defaultBranch says otherwise
+        .globl  _git_init
+        .p2align 2
+_git_init:
+        ENTER   48
+        mov     x19, x0
+        ARG     0, "git"
+        ARG     1, "config"
+        ARG     2, "--get"
+        ARG     3, "init.defaultBranch"
+        ARGEND  4
+        mov     x0, sp
+        mov     x1, x19
+        mov     x2, #0
+        bl      _git_run
+        mov     x20, x0
+        mov     x0, x19
+        bl      _buf_clear
+        ARG     0, "git"
+        ARG     1, "init"
+        ARGEND  2
+        cbz     x20, 1f
+        ARG     2, "-b"
+        ARG     3, "main"
+        ARGEND  4
+1:      mov     x0, sp
+        mov     x1, x19
+        mov     x2, #1
+        bl      _git_run
+        LEAVE
+
+// i64 git_ignored(const char *root, buf *out)    the files and folders ("dir/")
+// git ignores, NUL-separated (a folder's contents aren't listed)
+        .globl  _git_ignored
+        .p2align 2
+_git_ignored:
+        ENTER   80
+        mov     x19, x0
+        mov     x20, x1
+        ARG     0, "git"
+        ARG     1, "ls-files"
+        ARG     2, "-z"
+        ARG     3, "--others"
+        ARG     4, "--ignored"
+        ARG     5, "--exclude-standard"
+        ARG     6, "--directory"
+        ARGEND  7
+        mov     x0, x19
+        mov     x1, sp
+        mov     x2, x20
+        mov     x3, #0
+        bl      _git_run_in
+        LEAVE
+
+// void gh_user(buf *out)      who the GitHub CLI is signed in as ("" if unknown)
+        .globl  _gh_user
+        .p2align 2
+_gh_user:
+        ENTER   64
+        mov     x19, x0
+        ARG     0, "gh"
+        ARG     1, "config"
+        ARG     2, "get"
+        ARG     3, "-h"
+        ARG     4, "github.com"
+        ARG     5, "user"
+        ARGEND  6
+        mov     x0, sp
+        mov     x1, x19
+        mov     x2, #0
+        bl      _git_run
+        cbz     x0, 1f
+        mov     x0, x19
+        bl      _buf_clear
+1:      mov     x0, x19
+        bl      _buf_trim
+        LEAVE
+
+// i64 gh_publish(const char *name, u64 public, buf *out)
+//   gh repo create NAME --private|--public --source . --remote origin --push
+// then makes sure the branch tracks origin, and ends the output with a
+// "Published to <url>" line (the status line shows the last line).
+        .globl  _gh_publish
+        .p2align 2
+_gh_publish:
+        ENTER   128                             // argv [sp]   temp buf [sp + 96]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        ARG     0, "gh"
+        ARG     1, "repo"
+        ARG     2, "create"
+        ARGR    3, x19
+        ARG     4, "--private"
+        cbz     x20, 1f
+        ARG     4, "--public"
+1:      ARG     5, "--source"
+        ARG     6, "."
+        ARG     7, "--remote"
+        ARG     8, "origin"
+        ARG     9, "--push"
+        ARGEND  10
+        mov     x0, sp
+        mov     x1, x21
+        mov     x2, #1
+        bl      _git_run
+        mov     x22, x0
+        cbz     x22, Lgp_ok
+        mov     x0, x21
+        mov     w1, #10
+        bl      _buf_putc
+        cmn     x22, #1
+        b.ne    2f
+        mov     x0, x21
+        CSTR    x1, "The GitHub CLI (gh) was not found. Install it (brew install gh), then run gh auth login."
+        bl      _buf_puts
+        b       8f
+2:      ldr     x0, [x21]
+        cbz     x0, 8f
+        CSTR    x1, "gh auth login"
+        bl      _strstr
+        cbz     x0, 8f
+        mov     x0, x21
+        CSTR    x1, "Sign in to GitHub first: run gh auth login in Terminal."
+        bl      _buf_puts
+8:      mov     x0, x21
+        bl      _buf_terminate
+        mov     x0, x22
+        LEAVE
+Lgp_ok:
+        stp     xzr, xzr, [sp, #96]             // tracking origin's branch already?
+        str     xzr, [sp, #112]
+        ARG     0, "git"
+        ARG     1, "rev-parse"
+        ARG     2, "--abbrev-ref"
+        ARG     3, "--symbolic-full-name"
+        ARG     4, "@{u}"
+        ARGEND  5
+        mov     x0, sp
+        add     x1, sp, #96
+        mov     x2, #0
+        bl      _git_run
+        cbz     x0, 3f
+        add     x0, sp, #96                     // no: --set-upstream-to=origin/<branch>
+        bl      _buf_clear
+        add     x0, sp, #96
+        CSTR    x1, "--set-upstream-to=origin/"
+        bl      _buf_puts
+        ARG     0, "git"
+        ARG     1, "branch"
+        ARG     2, "--show-current"
+        ARGEND  3
+        mov     x0, sp
+        add     x1, sp, #96
+        mov     x2, #0
+        bl      _git_run
+        add     x0, sp, #96
+        bl      _buf_trim
+        ARG     0, "git"
+        ARG     1, "branch"
+        ldr     x9, [sp, #96]
+        ARGR    2, x9
+        ARGEND  3
+        mov     x0, sp
+        mov     x1, x21
+        mov     x2, #1
+        bl      _git_run
+3:      add     x0, sp, #96                     // the repository's URL, from gh's output
+        bl      _buf_clear
+        ldr     x0, [x21]
+        cbz     x0, 6f
+        CSTR    x1, "https://github.com/"
+        bl      _strstr
+        cbz     x0, 6f
+        mov     x22, x0
+        mov     x23, x0
+4:      ldrb    w9, [x23]
+        cmp     w9, #' '
+        b.ls    5f
+        add     x23, x23, #1
+        b       4b
+5:      sub     x2, x23, x22
+        cmp     x2, #4                          // without a ".git"
+        b.ls    51f
+        sub     x9, x23, #4
+        ldr     w9, [x9]
+        mov     w10, #0x672e                    // ".git"
+        movk    w10, #0x7469, lsl #16
+        cmp     w9, w10
+        b.ne    51f
+        sub     x2, x2, #4
+51:     add     x0, sp, #96
+        mov     x1, x22
+        bl      _buf_put
+6:      mov     x0, x21
+        CSTR    x1, "\nPublished to "
+        bl      _buf_puts
+        ldr     x9, [sp, #104]
+        cbz     x9, 7f
+        mov     x0, x21
+        ldp     x1, x2, [sp, #96]
+        bl      _buf_put
+        b       71f
+7:      mov     x0, x21
+        CSTR    x1, "GitHub"
+        bl      _buf_puts
+71:     mov     x0, x21
+        bl      _buf_terminate
+        add     x0, sp, #96
+        bl      _buf_free
+        mov     x0, #0
         LEAVE
 
 // --------------------------------------------------------------------

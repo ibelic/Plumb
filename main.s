@@ -23,12 +23,23 @@
 // another, tabs.s); the open tabs, window frame, layout and message text come
 // back on the next launch.
 //
-// Usage:  plumb [repo-dir]           (last session, plus repo-dir if given;
+// A narrow activity bar on the far left switches the sidebar between Source
+// Control (all of the above) and the Explorer (explorer.s: the folder's
+// files, and an editor for them on the right). A folder that isn't a git
+// repository opens too: Source Control then offers Initialize Repository
+// (git init), and once there is a commit, Push becomes Publish Branch (a new
+// private or public GitHub repository, made with gh).
+//
+// Usage:  plumb [dir]                (last session, plus dir if given;
 //                                     nothing saved: a folder picker opens)
 // Tests:  plumb --tabs-test out.png    (tabs + session, see tabs.s)
 //         plumb DIR --snapshot out.png [--row N] [--preview] [--dark]
 //                   [--expand N] [--action-row N]   (GitHub Actions tree)
 //                   [--msg TEXT] [--grip DY]   (message box text, drag its grip)
+//                   [--explorer] [--open FILE]   (the Explorer, FILE in the editor)
+//         plumb DIR --init [--commit MSG [--push]]   (headless: Initialize
+//                   Repository, commit, push / publish; PLUMB_PUBLISH=private
+//                   or public answers the publish question)
 //         plumb --md file.md [--dark]      (prints the generated HTML)
 
         .include "macros.inc"
@@ -40,8 +51,9 @@
 .equ MSG_MIN,    40                     // the grip can't make it shorter than this
 .equ GRIP_STRIP, 12                     // the strip at the box's bottom that holds the grip
 .equ SPLIT_MIN,  150                    // nor squeeze the file list + Actions below this
-.equ WIN_MIN_W,  760                    // smallest window content (with the default box)
+.equ WIN_MIN_W,  804                    // smallest window content (with the default box)
 .equ WIN_MIN_H,  460
+.equ ACT_W,      44                     // the activity bar (Explorer / Source Control)
 
 .macro USTR text                        // x0 = NSString from a UTF-8 literal
         CSTR    x0, "\text"
@@ -200,9 +212,45 @@ Lm_arg:
 49:     mov     x0, x22                         // --tabs-test OUT.png (self-test, tabs.s)
         CSTR    x1, "--tabs-test"
         bl      _strcmp
-        cbnz    w0, 5f
+        cbnz    w0, 50f
         bl      Lm_value
         STORE   x0, g_tabstest
+        b       Lm_arg_next
+50:     mov     x0, x22                         // --explorer (snapshot: the Explorer)
+        CSTR    x1, "--explorer"
+        bl      _strcmp
+        cbnz    w0, 51f
+        mov     x9, #1
+        STORE   x9, g_snap_explorer
+        b       Lm_arg_next
+51:     mov     x0, x22                         // --open FILE (snapshot: FILE in the editor)
+        CSTR    x1, "--open"
+        bl      _strcmp
+        cbnz    w0, 521f
+        bl      Lm_value
+        STORE   x0, g_snap_open
+        b       Lm_arg_next
+521:    mov     x0, x22                         // --type TEXT (snapshot: type in the editor)
+        CSTR    x1, "--type"
+        bl      _strcmp
+        cbnz    w0, 522f
+        bl      Lm_value
+        STORE   x0, g_snap_type
+        b       Lm_arg_next
+522:    mov     x0, x22                         // --save (snapshot: ⌘S after --type)
+        CSTR    x1, "--save"
+        bl      _strcmp
+        cbnz    w0, 52f
+        mov     x9, #1
+        STORE   x9, g_snap_save
+        b       Lm_arg_next
+52:     mov     x0, x22                         // --init (self-test: Initialize Repository)
+        CSTR    x1, "--init"
+        bl      _strcmp
+        cbnz    w0, 5f
+        LOAD    x9, g_auto
+        orr     x9, x9, #4
+        STORE   x9, g_auto
         b       Lm_arg_next
 5:      mov     x0, x22
         CSTR    x1, "-psn_"                     // Finder's process serial number
@@ -319,7 +367,18 @@ Lm_arg_done:
         bl      _git_root
         mov     x1, #-1
         bl      _tab_new
-        mov     x0, #1
+        LOAD    x0, g_open_norepo
+        bl      _tab_set_norepo
+        LOAD    x9, g_auto                      // --init: as if Initialize Repository
+        tbz     x9, #2, 61f                     // was clicked
+        bl      _m_init_repo
+        LOAD    x9, g_norepo
+        cbz     x9, 61f
+        CSTR    x0, "self-test: git init failed"
+        bl      _puts
+        mov     w0, #1
+        bl      _exit
+61:     mov     x0, #1
         bl      _refresh
         LOAD    x0, g_snapshot
         cbz     x0, 3f
@@ -360,6 +419,12 @@ _make_controller:
         METHOD  "bgCommit:", _m_bg_commit, "v@:@"
         METHOD  "bgPush:", _m_bg_push, "v@:@"
         METHOD  "opDone:", _m_op_done, "v@:@"
+        METHOD  "bgPublish:", _m_bg_publish, "v@:@"
+        METHOD  "initRepo:", _m_init_repo, "v@:@"
+        METHOD  "showExplorer:", _m_show_explorer, "v@:@"
+        METHOD  "showSCM:", _m_show_scm, "v@:@"
+        METHOD  "saveFile:", _m_save_file, "v@:@"
+        METHOD  "applicationShouldTerminate:", _m_should_terminate, "Q@:@"
         METHOD  "observeValueForKeyPath:ofObject:change:context:", _m_appearance_changed, "v@:@@@^v"
         mov     x0, x20                         // + the GitHub Actions outline (actions.s)
         bl      _ac_register
@@ -432,13 +497,19 @@ _build_menu:
         mov     x2, x21
         MSG     "setSubmenu:"
         MENUITEM x21, "New Tab", "newTab:", "t"
-        USTR    "Open Repository…"              // (NSSTR is ASCII only)
+        USTR    "Open Folder…"                  // (NSSTR is ASCII only)
         mov     x22, x0
         mov     x0, x21
         mov     x2, x22
         SEL     x3, "newTab:"
         NSSTR   x4, "o"
         MSG     "addItemWithTitle:action:keyEquivalent:"
+        CLS     x0, NSMenuItem
+        MSG     "separatorItem"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "addItem:"
+        MENUITEM x21, "Save", "saveFile:", "s"
         CLS     x0, NSMenuItem
         MSG     "separatorItem"
         mov     x2, x0
@@ -471,6 +542,43 @@ _build_menu:
         MENUITEM x21, "Copy", "copy:", "c"
         MENUITEM x21, "Paste", "paste:", "v"
         MENUITEM x21, "Select All", "selectAll:", "a"
+        CLS     x0, NSMenuItem                  // find bar (editor, diff, logs)
+        MSG     "separatorItem"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "addItem:"
+        USTR    "Find…"
+        mov     x2, x0
+        mov     x0, x21
+        SEL     x3, "performTextFinderAction:"
+        NSSTR   x4, "f"
+        MSG     "addItemWithTitle:action:keyEquivalent:"
+        mov     x2, #1                          // NSTextFinderActionShowFindInterface
+        MSG     "setTag:"
+        MENUITEM x21, "Find Next", "performTextFinderAction:", "g"
+        mov     x2, #2                          // NSTextFinderActionNextMatch
+        MSG     "setTag:"
+        MENUITEM x21, "Find Previous", "performTextFinderAction:", "G"
+        mov     x2, #3                          // NSTextFinderActionPreviousMatch
+        MSG     "setTag:"
+        CLS     x0, NSMenuItem                  // View menu: the sidebar
+        MSG     "new"
+        mov     x20, x0
+        mov     x0, x19
+        mov     x2, x20
+        MSG     "addItem:"
+        CLS     x0, NSMenu
+        MSG     "alloc"
+        NSSTR   x2, "View"
+        MSG     "initWithTitle:"
+        mov     x21, x0
+        mov     x0, x20
+        mov     x2, x21
+        MSG     "setSubmenu:"
+        MENUITEM x21, "Explorer", "showExplorer:", "E"
+        MENUITEM x21, "Source Control", "showSCM:", "g"
+        mov     x2, #0x60000                    // control | shift
+        MSG     "setKeyEquivalentModifierMask:"
         CLS     x0, NSMenuItem                  // Window menu
         MSG     "new"
         mov     x20, x0
@@ -718,8 +826,9 @@ _is_dark:
         and     x0, x0, #1
         LEAVE
 
-// Pick the repository: command-line dir, or a folder picker. Exits if the
-// folder is not inside a git work tree.
+// Pick the folder (test modes): command-line dir, or a folder picker. Its
+// repository's root, or (no repository) the folder itself, g_open_norepo = 1.
+// Exits if it isn't a folder.
         .p2align 2
 _open_repo:
         ENTER   32
@@ -736,24 +845,25 @@ _open_repo:
         bl      _exit
 1:      mov     x0, x19
         mov     x1, sp
-        bl      _git_toplevel
-        cbnz    x0, Lor_bad
+        bl      _resolve_folder
+        tbnz    x0, #63, Lor_bad
+        STORE   x0, g_open_norepo
         ldr     x0, [sp]
         bl      _git_set_root
         mov     x0, sp
         bl      _buf_free
         LEAVE
 Lor_bad:
-        LOAD    x9, g_snapshot
-        cbz     x9, 2f
-        CSTR    x0, "plumb: not a git repository"
+        bl      _is_test_mode
+        cbz     x0, 2f
+        CSTR    x0, "plumb: not a folder"
         bl      _puts
         mov     w0, #1
         bl      _exit
 2:      CLS     x0, NSAlert
         MSG     "new"
         mov     x20, x0
-        NSSTR   x2, "Not a git repository"
+        NSSTR   x2, "Folder not found"
         MSG     "setMessageText:"
         mov     x0, x19
         bl      _nsstr_utf8
@@ -782,10 +892,10 @@ _choose_folder:
         mov     x2, #0
         MSG     "setCanChooseFiles:"
         mov     x0, x19
-        NSSTR   x2, "Choose a git repository folder"
+        NSSTR   x2, "Choose a git repository, or a folder to start one in"
         MSG     "setMessage:"
         mov     x0, x19
-        NSSTR   x2, "Open Repository"
+        NSSTR   x2, "Open"
         MSG     "setPrompt:"
         mov     x0, x19
         MSG     "runModal"
@@ -796,6 +906,46 @@ _choose_folder:
         MSG     "fileSystemRepresentation"
         LEAVE
 1:      mov     x0, #0
+        LEAVE
+
+// i64 resolve_folder(const char *path, buf *out)    what a tab for path shows:
+//   0  a git work tree, out = its root
+//   1  a folder that isn't in one (yet), out = its real path
+//  -1  not a folder
+        .globl  _resolve_folder
+        .p2align 2
+_resolve_folder:
+        ENTER   1184                            // [sp] real path   [sp + 1024] struct stat
+        mov     x19, x0
+        mov     x20, x1
+        mov     x0, x19
+        mov     x1, x20
+        bl      _git_toplevel
+        cbnz    x0, 1f
+        mov     x0, #0
+        LEAVE
+1:      mov     x0, x20
+        bl      _buf_clear
+        mov     x0, x19
+        mov     x1, sp
+        bl      _realpath$DARWIN_EXTSN
+        cbz     x0, 8f
+        mov     x0, sp
+        add     x1, sp, #1024
+        bl      _stat
+        cbnz    w0, 8f
+        ldrh    w9, [sp, #1028]                 // st_mode
+        and     w9, w9, #0xf000
+        cmp     w9, #0x4000                     // S_IFDIR
+        b.ne    8f
+        mov     x0, x20
+        mov     x1, sp
+        bl      _buf_puts
+        mov     x0, x20
+        bl      _buf_terminate
+        mov     x0, #1
+        LEAVE
+8:      mov     x0, #-1
         LEAVE
 
 // ==================================================================== window
@@ -836,8 +986,11 @@ _make_window:
         MSG     "center"
         LEAVE
 
-// A tab's view tree: the left | right split in a root view (g_tab_root)
-// that tabs.s makes the window's content view while the tab is shown.
+// A tab's view tree: the activity bar and the left | right split in a root
+// view (g_tab_root) that tabs.s makes the window's content view while the
+// tab is shown. The sidebar holds three views (Source Control, Initialize
+// Repository, Explorer) and the right pane two (diff / log, editor);
+// mode_apply shows the ones that fit.
         .globl  _build_window
         .p2align 2
 _build_window:
@@ -894,10 +1047,406 @@ _build_window:
         FLOAT   d0, 300
         mov     x2, #0
         MSG     "setPosition:ofDividerAtIndex:"
+        mov     x0, x22                         // the sidebar's views
+        bl      _fill_view
+        STORE   x0, g_scm_view
         mov     x0, x22
-        bl      _build_left
+        bl      _fill_view
+        STORE   x0, g_init_view
+        mov     x0, x22
+        bl      _fill_view
+        STORE   x0, g_ex_side
+        mov     x0, x23                         // the right pane's
+        bl      _fill_view
+        STORE   x0, g_right_scm
         mov     x0, x23
+        bl      _fill_view
+        STORE   x0, g_right_ed
+        LOAD    x0, g_scm_view
+        bl      _build_left
+        LOAD    x0, g_init_view
+        bl      _build_init
+        LOAD    x0, g_right_scm
         bl      _build_right
+        bl      _git_root
+        mov     x2, x0
+        LOAD    x0, g_ex_side
+        LOAD    x1, g_right_ed
+        mov     x3, #1
+        bl      _ex_new
+        STORE   x0, g_explorer
+        mov     x0, x20                         // the activity bar, left of the split
+        bl      _build_activity
+        LOAD    x0, g_main_split
+        RECT    ACT_W, 0, (1100 - ACT_W), 720
+        MSG     "setFrame:"
+        bl      _mode_apply
+        LEAVE
+
+// NSView *fill_view(NSView *parent)     a view as big as parent, resizing with it
+        .p2align 2
+_fill_view:
+        ENTER   32
+        mov     x19, x0
+        MSG     "bounds"
+        stp     d0, d1, [sp]
+        stp     d2, d3, [sp, #16]
+        CLS     x0, NSView
+        MSG     "alloc"
+        ldp     d0, d1, [sp]
+        ldp     d2, d3, [sp, #16]
+        MSG     "initWithFrame:"
+        mov     x20, x0
+        mov     x2, #18
+        MSG     "setAutoresizingMask:"
+        mov     x0, x19
+        mov     x2, x20
+        MSG     "addSubview:"
+        mov     x0, x20
+        LEAVE
+
+// build_activity(NSView *root)     the activity bar: Explorer, Source Control
+        .p2align 2
+_build_activity:
+        ENTER
+        mov     x19, x0
+        CLS     x0, NSView
+        MSG     "alloc"
+        RECT    0, 0, ACT_W, 720
+        MSG     "initWithFrame:"
+        mov     x20, x0
+        mov     x1, x19
+        mov     x2, #20                         // full height, at the left
+        RECT    0, 0, ACT_W, 720
+        bl      _place
+        CLS     x0, NSBox                       // a line along its right edge
+        MSG     "alloc"
+        RECT    0, 0, 1, 720
+        MSG     "initWithFrame:"
+        mov     x21, x0
+        mov     x2, #2                          // NSBoxSeparator
+        MSG     "setBoxType:"
+        mov     x0, x21
+        mov     x1, x20
+        mov     x2, #17
+        RECT    (ACT_W - 1), 0, 1, 720
+        bl      _place
+        USTR    "Explorer (⇧⌘E)"
+        mov     x2, x0
+        mov     x0, x20
+        NSSTR   x1, "doc.on.doc"
+        SEL     x3, "showExplorer:"
+        mov     x4, #676
+        bl      _act_button
+        STORE   x0, g_act_ex
+        USTR    "Source Control (⌃⇧G)"
+        mov     x2, x0
+        mov     x0, x20
+        NSSTR   x1, "arrow.triangle.branch"
+        SEL     x3, "showSCM:"
+        mov     x4, #632
+        bl      _act_button
+        STORE   x0, g_act_scm
+        CLS     x0, NSBox                       // the mark next to the shown one
+        MSG     "alloc"
+        RECT    0, 0, 2, 28
+        MSG     "initWithFrame:"
+        mov     x21, x0
+        STORE   x21, g_act_mark
+        mov     x2, #4                          // NSBoxCustom
+        MSG     "setBoxType:"
+        mov     x0, x21
+        mov     x2, #0                          // NSNoTitle
+        MSG     "setTitlePosition:"
+        mov     x0, x21
+        movi    d0, #0
+        MSG     "setBorderWidth:"
+        CLS     x0, NSColor
+        MSG     "controlAccentColor"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "setFillColor:"
+        mov     x0, x21
+        mov     x1, x20
+        mov     x2, #8
+        RECT    0, 678, 2, 28
+        bl      _place
+        LEAVE
+
+// NSButton *act_button(NSView *bar, NSString *symbol, NSString *tip, SEL action, u64 y)
+        .p2align 2
+_act_button:
+        ENTER
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        mov     x23, x4
+        CLS     x0, NSImage
+        mov     x2, x20
+        mov     x3, x21
+        MSG     "imageWithSystemSymbolName:accessibilityDescription:"
+        mov     x24, x0
+        CLS     x0, NSImageSymbolConfiguration
+        FLOAT   d0, 18
+        movi    d1, #0
+        MSG     "configurationWithPointSize:weight:"
+        mov     x2, x0
+        mov     x0, x24
+        MSG     "imageWithSymbolConfiguration:"
+        cbz     x0, 1f
+        mov     x24, x0
+1:      mov     x2, x24
+        LOAD    x3, g_ctl
+        mov     x4, x22
+        CLS     x0, NSButton
+        MSG     "buttonWithImage:target:action:"
+        mov     x24, x0
+        mov     x2, #0
+        MSG     "setBordered:"
+        mov     x0, x24
+        mov     x2, x21
+        MSG     "setToolTip:"
+        FLOAT   d0, 6
+        ucvtf   d1, x23
+        FLOAT   d2, 32
+        FLOAT   d3, 32
+        mov     x0, x24
+        mov     x1, x19
+        mov     x2, #8                          // stick to the top
+        bl      _place
+        mov     x0, x24
+        LEAVE
+
+// mode_apply()     show the sidebar (and right pane) for g_mode / g_norepo
+        .globl  _mode_apply
+        .p2align 2
+_mode_apply:
+        ENTER
+        LOAD    x19, g_mode                     // 1: Explorer
+        LOAD    x20, g_norepo
+        orr     x2, x19, x20                    // Source Control: a repository's
+        LOAD    x0, g_scm_view
+        MSG     "setHidden:"
+        eor     x9, x20, #1                     // or Initialize Repository
+        orr     x2, x19, x9
+        LOAD    x0, g_init_view
+        MSG     "setHidden:"
+        eor     x2, x19, #1
+        LOAD    x0, g_ex_side
+        MSG     "setHidden:"
+        mov     x2, x19
+        LOAD    x0, g_right_scm
+        MSG     "setHidden:"
+        eor     x2, x19, #1
+        LOAD    x0, g_right_ed
+        MSG     "setHidden:"
+        LOAD    x21, g_act_scm                  // the shown one's button stands out
+        LOAD    x22, g_act_ex
+        cbz     x19, 1f
+        mov     x21, x22
+        LOAD    x22, g_act_scm
+1:      CLS     x0, NSColor
+        MSG     "labelColor"
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "setContentTintColor:"
+        CLS     x0, NSColor
+        MSG     "tertiaryLabelColor"
+        mov     x2, x0
+        mov     x0, x22
+        MSG     "setContentTintColor:"
+        mov     x0, x21
+        MSG     "frame"
+        FLOAT   d4, 2
+        fadd    d1, d1, d4
+        movi    d0, #0
+        LOAD    x0, g_act_mark
+        MSG     "setFrameOrigin:"
+        LOAD    x0, g_explorer
+        mov     x1, x19
+        bl      _ex_show
+        LEAVE
+
+// NSView *default_focus()      where typing goes in the shown sidebar
+        .globl  _default_focus
+        .p2align 2
+_default_focus:
+        LOAD    x9, g_mode
+        cbz     x9, 1f
+        LOAD    x0, g_explorer
+        b       _ex_focus_view
+1:      LOAD    x0, g_msg_field
+        LOAD    x9, g_norepo
+        cbz     x9, 2f
+        LOAD    x0, g_init_btn
+2:      ret
+
+// - showExplorer: / showSCM:      the activity bar, ⇧⌘E / ⌃⇧G
+        .p2align 2
+_m_show_explorer:
+        mov     x0, #1
+        b       _set_mode
+        .p2align 2
+_m_show_scm:
+        mov     x0, #0
+        b       _set_mode
+
+// set_mode(u64 mode)     0 Source Control, 1 Explorer
+        .p2align 2
+_set_mode:
+        ENTER
+        mov     x19, x0
+        LOAD    x9, g_tab_root
+        cbz     x9, 9f
+        STORE   x19, g_mode
+        bl      _mode_apply
+        bl      _default_focus
+        mov     x2, x0
+        LOAD    x0, g_window
+        MSG     "makeFirstResponder:"
+        bl      _session_save
+9:      LEAVE
+
+// tab_set_norepo(u64 flag)     the active tab's folder isn't a git repository
+// (1), or is one (0)
+        .globl  _tab_set_norepo
+        .p2align 2
+_tab_set_norepo:
+        ENTER
+        mov     x19, x0
+        STORE   x19, g_norepo
+        bl      _git_root
+        mov     x1, x0
+        eor     x2, x19, #1
+        LOAD    x0, g_explorer
+        bl      _ex_set_root
+        cbz     x19, 1f
+        USTR    "This folder isn't a git repository yet."
+        bl      _make_message
+        bl      _set_content
+1:      bl      _mode_apply
+        LEAVE
+
+// build_init(pane)      Source Control for a folder without a repository
+        .p2align 2
+_build_init:
+        ENTER
+        mov     x19, x0
+        NSSTR   x0, "SOURCE CONTROL"
+        mov     x1, #11
+        mov     x2, #1
+        bl      _make_label
+        mov     x20, x0
+        COLOR   x2, COL_DIM
+        MSG     "setTextColor:"
+        mov     x0, x20
+        mov     x1, x19
+        mov     x2, #10
+        RECT    14, 694, 272, 16
+        bl      _place
+        USTR    "The folder currently open doesn't have a Git repository. You can initialize a repository, which will enable source control features powered by Git."
+        mov     x2, x0
+        CLS     x0, NSTextField
+        MSG     "wrappingLabelWithString:"
+        mov     x20, x0
+        CLS     x0, NSFont
+        FLOAT   d0, 12
+        MSG     "systemFontOfSize:"
+        mov     x2, x0
+        mov     x0, x20
+        MSG     "setFont:"
+        mov     x0, x20
+        mov     x1, x19
+        mov     x2, #10
+        RECT    14, 610, 272, 72
+        bl      _place
+        USTR    "Initialize Repository"
+        mov     x2, x0
+        LOAD    x3, g_ctl
+        SEL     x4, "initRepo:"
+        CLS     x0, NSButton
+        MSG     "buttonWithTitle:target:action:"
+        mov     x20, x0
+        STORE   x20, g_init_btn
+        CLS     x0, NSColor
+        MSG     "controlAccentColor"
+        mov     x2, x0
+        mov     x0, x20
+        MSG     "setBezelColor:"
+        mov     x0, x20
+        mov     x1, x19
+        mov     x2, #10
+        RECT    12, 570, 276, 32
+        bl      _place
+        LEAVE
+
+// - initRepo:      Initialize Repository: git init, then it's a repository
+        .p2align 2
+_m_init_repo:
+        ENTER   32
+        LOAD    x9, g_norepo
+        cbz     x9, 9f
+        LOAD    x9, g_busy
+        cbnz    x9, 9f
+        ZBUF    0
+        mov     x0, sp
+        bl      _git_init
+        cbz     x0, 2f
+        bl      _is_test_mode                   // failed: say why
+        cbz     x0, 1f
+        ldr     x0, [sp]
+        cbz     x0, 8f
+        bl      _puts
+        b       8f
+1:      ldp     x0, x1, [sp]
+        bl      _nsstr_bytes
+        mov     x20, x0
+        USTR    "Couldn't initialize a repository."
+        mov     x1, x20
+        bl      _show_alert
+        b       8f
+2:      mov     x0, sp                          // its root (git resolves symlinks)
+        bl      _buf_clear
+        bl      _git_root
+        mov     x1, sp
+        bl      _git_toplevel
+        cbnz    x0, 3f
+        bl      _git_root
+        ldr     x1, [sp]
+        bl      _strcmp
+        cbz     w0, 3f
+        ldr     x0, [sp]
+        bl      _git_set_root
+        bl      _tab_root_changed
+3:      mov     x0, #0
+        bl      _tab_set_norepo
+        LOAD    x0, g_window
+        LOAD    x2, g_msg_field
+        MSG     "makeFirstResponder:"
+        mov     x0, #1
+        bl      _refresh
+        USTR    "✓ Initialized a git repository"
+        mov     x1, #COL_OK
+        bl      _set_status
+        bl      _session_save
+8:      mov     x0, sp
+        bl      _buf_free
+9:      LEAVE
+
+// - saveFile:      ⌘S: the editor's file
+        .p2align 2
+_m_save_file:
+        ENTER
+        LOAD    x0, g_explorer
+        bl      _ex_save
+        LEAVE
+
+// - (NSApplicationTerminateReply)applicationShouldTerminate:    unsaved edits?
+        .p2align 2
+_m_should_terminate:
+        ENTER
+        bl      _ex_confirm_all                 // 1 = NSTerminateNow, 0 = Cancel
         LEAVE
 
 // view *place(view, parent, autoresizingMask, d0-d3 = frame)
@@ -1571,6 +2120,12 @@ _build_right:
         mov     x0, x21
         mov     x2, #1
         MSG     "setSelectable:"
+        mov     x0, x21                         // ⌘F: find in the diff / log
+        mov     x2, #1
+        MSG     "setUsesFindBar:"
+        mov     x0, x21
+        mov     x2, #1
+        MSG     "setIncrementalSearchingEnabled:"
         mov     x0, x21
         SIZE    8, 10
         MSG     "setTextContainerInset:"
@@ -1597,7 +2152,12 @@ _refresh:
         ret
 1:      ENTER   32
         mov     x19, x0
-        ZBUF    0
+        LOAD    x9, g_norepo                    // no repository: just the Explorer
+        cbz     x9, 2f
+        LOAD    x0, g_explorer
+        bl      _ex_refresh
+        LEAVE
+2:      ZBUF    0
         mov     x0, sp
         bl      _git_status
         cbnz    x19, 1f
@@ -1621,6 +2181,9 @@ _refresh:
         ADDR    x1, g_entries
         bl      _git_parse_status
         STORE   x0, g_count
+        LOAD    x0, g_explorer                  // the Explorer's colors
+        ADDR    x1, g_entries
+        bl      _ex_set_status
         bl      _rebuild_rows
         bl      _update_changes_label
         LOAD    x0, g_table
@@ -1639,10 +2202,13 @@ Lrf_rest:
         bl      _update_base
         bl      _update_buttons
         bl      _show_selected
+        LOAD    x0, g_explorer                  // new files, deleted ones, edits
+        bl      _ex_refresh                     // made elsewhere
         LEAVE
 
-// Commit needs changes, Push something to send (git_can_push). While a
-// commit / push runs both stay off (set_busy); opDone refreshes after it.
+// Commit needs changes, Push something to send (git_can_push). A branch
+// without an upstream gets Publish Branch instead. While a commit / push
+// runs both stay off (set_busy); opDone refreshes after it.
         .p2align 2
 _update_buttons:
         LOAD    x9, g_busy
@@ -1655,10 +2221,33 @@ _update_buttons:
         LOAD    x0, g_commit_btn
         MSG     "setEnabled:"
         bl      _git_can_push
-        mov     x2, x0
+        mov     x19, x0
+        STORE   x19, g_push_kind
+        cmp     x19, #0
+        cset    x2, ne
         LOAD    x0, g_push_btn
         MSG     "setEnabled:"
-        LEAVE
+        cmp     x19, #2                         // 2, 3: Publish Branch
+        cset    x20, hs
+        LOAD    x9, g_push_title
+        cmp     x9, x20
+        b.eq    9f
+        STORE   x20, g_push_title
+        cbz     x20, 2f
+        USTR    "☁︎ Publish Branch"
+        mov     x21, x0
+        USTR    "Push this branch and track it (a new GitHub repository if there's no origin yet)"
+        b       3f
+2:      USTR    "↑ Push"
+        mov     x21, x0
+        mov     x0, #0
+3:      mov     x2, x0
+        LOAD    x0, g_push_btn
+        MSG     "setToolTip:"
+        LOAD    x0, g_push_btn
+        mov     x2, x21
+        MSG     "setTitle:"
+9:      LEAVE
 
 // Attributed strings for every row of the file list.
         .p2align 2
@@ -1866,6 +2455,8 @@ Lrs_none:
         .p2align 2
 _show_selected:
         LOAD    x9, _g_right_actions            // the pane shows a GitHub Actions item
+        LOAD    x10, g_norepo                   // (or no repository: tab_set_norepo's note)
+        orr     x9, x9, x10
         cbz     x9, 1f
         ret
 1:      ENTER   32
@@ -2442,7 +3033,11 @@ _m_commit:
         ENTER
         LOAD    x9, g_busy
         cbnz    x9, 9f
-        LOAD    x0, g_msg_field
+        LOAD    x9, g_norepo                    // no repository (yet)
+        cbz     x9, 0f
+        bl      _NSBeep
+        b       9f
+0:      LOAD    x0, g_msg_field
         MSG     "string"
         mov     x2, x0
         CLS     x0, NSString                    // a copy: the text view's string is live
@@ -2485,7 +3080,14 @@ _m_push:
         ENTER
         LOAD    x9, g_busy
         cbnz    x9, 9f
-        mov     x9, #2
+        LOAD    x9, g_norepo
+        cbnz    x9, 9f
+        LOAD    x9, g_push_kind                 // no origin yet: a new GitHub repository
+        cmp     x9, #3
+        b.ne    1f
+        bl      _publish_github
+        b       9f
+1:      mov     x9, #2
         STORE   x9, g_op_kind
         USTR    "Pushing…"
         bl      _set_busy
@@ -2494,6 +3096,112 @@ _m_push:
         mov     x3, #0
         MSG     "performSelectorInBackground:withObject:"
 9:      LEAVE
+
+// publish_github()     Publish Branch without an origin: ask for the name and
+// private / public, then gh repo create … --push on a background thread
+        .p2align 2
+_publish_github:
+        ENTER   64                              // [sp] buf   [sp + 24] name, public?
+        ZBUF    0
+        bl      _git_root
+        bl      _nsstr_utf8
+        MSG     "lastPathComponent"
+        str     x0, [sp, #24]                   // the folder's name
+        CSTR    x0, "PLUMB_PUBLISH"             // self-test: the answer, no dialog
+        bl      _getenv
+        cbz     x0, 1f
+        CSTR    x1, "public"
+        bl      _strcmp
+        cmp     w0, #0
+        cset    x19, eq
+        b       4f
+1:      mov     x0, sp                          // signed in to gh as?
+        bl      _gh_user
+        USTR    "A new repository will be created on GitHub, and this branch pushed to it."
+        mov     x20, x0
+        ldr     x9, [sp, #8]
+        cbz     x9, 2f
+        USTR    "A new repository will be created on GitHub for "
+        mov     x20, x0
+        ldp     x0, x1, [sp]
+        bl      _nsstr_bytes
+        mov     x2, x0
+        mov     x0, x20
+        MSG     "stringByAppendingString:"
+        mov     x20, x0
+        USTR    ", and this branch pushed to it."
+        mov     x2, x0
+        mov     x0, x20
+        MSG     "stringByAppendingString:"
+        mov     x20, x0
+2:      NSSTR   x0, "Publish Branch to GitHub"
+        mov     x1, x20
+        ldr     x2, [sp, #24]
+        NSSTR   x3, "Publish Private"
+        NSSTR   x4, "Publish Public"
+        NSSTR   x5, "Cancel"
+        add     x6, sp, #32
+        bl      _prompt_text
+        cmp     x0, #2
+        b.hs    8f                              // cancelled
+        mov     x19, x0                         // 0 private, 1 public
+        ldr     x0, [sp, #32]
+        MSG     "length"
+        cbz     x0, 7f
+        ldr     x0, [sp, #32]
+        str     x0, [sp, #24]
+4:      CLS     x0, NSNumber
+        mov     x2, x19
+        MSG     "numberWithUnsignedLongLong:"
+        str     x0, [sp, #32]
+        CLS     x0, NSArray
+        add     x2, sp, #24
+        mov     x3, #2
+        MSG     "arrayWithObjects:count:"
+        mov     x20, x0
+        mov     x9, #3
+        STORE   x9, g_op_kind
+        USTR    "Publishing to GitHub…"
+        bl      _set_busy
+        LOAD    x0, g_ctl
+        SEL     x2, "bgPublish:"
+        mov     x3, x20
+        MSG     "performSelectorInBackground:withObject:"
+        b       8f
+7:      bl      _NSBeep
+8:      mov     x0, sp
+        bl      _buf_free
+        LEAVE
+
+// Background thread: gh repo create NAME --private|--public --source . --push
+        .p2align 2
+_m_bg_publish:
+        ENTER   32
+        mov     x19, x2
+        bl      _objc_autoreleasePoolPush
+        mov     x20, x0
+        ZBUF    0
+        mov     x0, x19
+        mov     x2, #0
+        MSG     "objectAtIndex:"
+        MSG     "UTF8String"
+        mov     x21, x0
+        mov     x0, x19
+        mov     x2, #1
+        MSG     "objectAtIndex:"
+        MSG     "unsignedLongLongValue"
+        mov     x1, x0
+        mov     x0, x21
+        mov     x2, sp
+        bl      _gh_publish
+        mov     x1, sp
+        mov     x2, #1                          // summary: "Published to <url>"
+        bl      _finish_op
+        mov     x0, sp
+        bl      _buf_free
+        mov     x0, x20
+        bl      _objc_autoreleasePoolPop
+        LEAVE
 
 // Background thread: git add -A && git commit -m <message>
         .p2align 2
@@ -2593,8 +3301,8 @@ _m_op_done:
         LOAD    x0, g_msg_field                 // committed: clear the message box
         NSSTR   x2, ""
         MSG     "setString:"
-1:      cmp     x22, #2                         // pushed: workflows start, watch them
-        b.ne    11f
+1:      cmp     x22, #2                         // pushed / published: workflows
+        b.lo    11f                             // start, watch them
         bl      _ac_after_push
 11:     mov     x0, x20
         MSG     "length"
@@ -2603,6 +3311,9 @@ _m_op_done:
         cmp     x22, #1
         b.eq    2f
         NSSTR   x20, "Pushed"
+        cmp     x22, #2
+        b.eq    2f
+        NSSTR   x20, "Published"
 2:      USTR    "✓ "
         mov     x2, x20
         MSG     "stringByAppendingString:"
@@ -2673,8 +3384,12 @@ _auto_start:
         cbnz    x9, 2f
         bl      _auto_report
         LEAVE
-1:      bl      _m_push
+1:      LOAD    x9, g_auto
+        tbz     x9, #1, 4f
+        bl      _m_push
 2:      LEAVE
+4:      bl      _auto_report                    // (--init alone)
+        LEAVE
 
         .p2align 2
 _auto_report:
@@ -2905,13 +3620,13 @@ _layout_set:
         .globl  _tab_dict
         .p2align 2
 _tab_dict:
-        ENTER   96                              // objects [sp], keys [sp + 48]
+        ENTER   128                             // objects [sp], keys [sp + 64]
         mov     x19, x0
         TVAR    x0, _g_git_root
         bl      _nsstr_utf8
         str     x0, [sp]
         NSSTR   x9, "Path"
-        str     x9, [sp, #48]
+        str     x9, [sp, #64]
         TVAR    x0, g_msg_field
         MSG     "string"
         mov     x2, x0
@@ -2921,7 +3636,7 @@ _tab_dict:
         MSG     "stringWithString:"
 1:      str     x0, [sp, #8]
         NSSTR   x9, "Message"
-        str     x9, [sp, #56]
+        str     x9, [sp, #72]
         TVAR    x0, g_msg_scroll
         MSG     "frame"
         fmov    d0, d3
@@ -2929,7 +3644,7 @@ _tab_dict:
         MSG     "numberWithDouble:"
         str     x0, [sp, #16]
         NSSTR   x9, "BoxHeight"
-        str     x9, [sp, #64]
+        str     x9, [sp, #80]
         TVAR    x0, g_left
         MSG     "frame"
         fmov    d0, d2
@@ -2937,7 +3652,7 @@ _tab_dict:
         MSG     "numberWithDouble:"
         str     x0, [sp, #24]
         NSSTR   x9, "SidebarWidth"
-        str     x9, [sp, #72]
+        str     x9, [sp, #88]
         TVAR    x0, g_left_split
         MSG     "subviews"
         MSG     "firstObject"
@@ -2947,11 +3662,24 @@ _tab_dict:
         MSG     "numberWithDouble:"
         str     x0, [sp, #32]
         NSSTR   x9, "ListHeight"
-        str     x9, [sp, #80]
+        str     x9, [sp, #96]
+        TVAR    x2, g_mode                      // the sidebar: 0 Source Control, 1 Explorer
+        CLS     x0, NSNumber
+        MSG     "numberWithUnsignedLongLong:"
+        str     x0, [sp, #40]
+        NSSTR   x9, "View"
+        str     x9, [sp, #104]
+        TVAR    x0, g_explorer                  // the file open in the editor
+        bl      _ex_file
+        cbnz    x0, 2f
+        NSSTR   x0, ""
+2:      str     x0, [sp, #48]
+        NSSTR   x9, "File"
+        str     x9, [sp, #112]
         CLS     x0, NSDictionary
         mov     x2, sp
-        add     x3, sp, #48
-        mov     x4, #5
+        add     x3, sp, #64
+        mov     x4, #7
         MSG     "dictionaryWithObjects:forKeys:count:"
         LEAVE
 
@@ -2982,14 +3710,34 @@ _tab_apply:
         NSSTR   x2, "Message"
         MSG     "objectForKey:"
         mov     x20, x0
-        cbz     x20, 9f
+        cbz     x20, 1f
         CLS     x2, NSString
         MSG     "isKindOfClass:"
         tst     w0, #0xff
-        b.eq    9f
+        b.eq    1f
         LOAD    x0, g_msg_field
         mov     x2, x20
         MSG     "setString:"
+1:      mov     x0, x19                         // the file that was open in the editor
+        NSSTR   x2, "File"
+        MSG     "objectForKey:"
+        mov     x20, x0
+        cbz     x20, 2f
+        CLS     x2, NSString
+        MSG     "isKindOfClass:"
+        tst     w0, #0xff
+        b.eq    2f
+        LOAD    x0, g_explorer
+        mov     x1, x20
+        bl      _ex_open
+2:      mov     x0, x19                         // and which sidebar was shown
+        NSSTR   x2, "View"
+        MSG     "objectForKey:"
+        MSG     "integerValue"
+        cmp     x0, #1
+        b.ne    9f
+        STORE   x0, g_mode
+        bl      _mode_apply
 9:      LEAVE
 
 // ==================================================================== test modes
@@ -3034,7 +3782,30 @@ _snapshot_mode:
 4:      LOAD    x0, g_snap_grip
         cbz     x0, 5f
         bl      _snap_drag_grip
-5:      LOAD    x0, g_snapshot
+5:      LOAD    x0, g_snap_open                 // --open FILE: in the editor
+        cbz     x0, 6f
+        bl      _nsstr_utf8
+        mov     x1, x0
+        LOAD    x0, g_explorer
+        bl      _ex_open
+        mov     x9, #1
+        STORE   x9, g_snap_explorer
+        LOAD    x0, g_snap_type                 // --type TEXT, --save
+        cbz     x0, 6f
+        bl      _nsstr_utf8
+        mov     x1, x0
+        LOAD    x0, g_explorer
+        bl      _ex_test_type
+        LOAD    x9, g_snap_save
+        cbz     x9, 6f
+        LOAD    x0, g_explorer
+        bl      _ex_save
+6:      LOAD    x9, g_snap_explorer             // --explorer: the Explorer
+        cbz     x9, 7f
+        mov     x9, #1
+        STORE   x9, g_mode
+        bl      _mode_apply
+7:      LOAD    x0, g_snapshot
         bl      _window_png
         mov     w0, #0
         bl      _exit
@@ -3332,6 +4103,26 @@ g_auto_msg:             .quad 0
 g_watchlog:             .quad 0
 g_tabstest:             .quad 0         // --tabs-test: PNG path
 g_fs_stream:            .quad 0         // FSEventStreamRef of the active tab
+g_snap_explorer:        .quad 0         // --explorer
+g_snap_open:            .quad 0         // --open FILE
+g_snap_type:            .quad 0         // --type TEXT
+g_snap_save:            .quad 0         // --save
+g_open_norepo:          .quad 0         // open_repo: the folder isn't a repository
+        .globl  g_explorer
+g_mode:                 .quad 0         // the sidebar: 0 Source Control, 1 Explorer
+g_norepo:               .quad 0         // 1: the folder isn't a git repository (yet)
+g_scm_view:             .quad 0         // sidebar: Source Control
+g_init_view:            .quad 0         //          Initialize Repository
+g_ex_side:              .quad 0         //          Explorer
+g_right_scm:            .quad 0         // right pane: diff / log
+g_right_ed:             .quad 0         //             editor
+g_act_ex:               .quad 0         // activity bar buttons
+g_act_scm:              .quad 0
+g_act_mark:             .quad 0
+g_init_btn:             .quad 0
+g_explorer:             .quad 0         // PlumbExplorer (explorer.s)
+g_push_kind:            .quad 0         // git_can_push
+g_push_title:           .quad 0         // 1: the button says Publish Branch
 Lzero:                  .quad 0
 
 // Per tab (tabs.s swaps these). Views are per tab too: each tab has its own
@@ -3366,6 +4157,20 @@ Ltab_vars:
         .quad   g_sel_code, 8
         .quad   g_preview_on, 8
         .quad   _g_git_root, 8
+        .quad   g_mode, 8
+        .quad   g_norepo, 8
+        .quad   g_scm_view, 8
+        .quad   g_init_view, 8
+        .quad   g_ex_side, 8
+        .quad   g_right_scm, 8
+        .quad   g_right_ed, 8
+        .quad   g_act_ex, 8
+        .quad   g_act_scm, 8
+        .quad   g_act_mark, 8
+        .quad   g_init_btn, 8
+        .quad   g_explorer, 8
+        .quad   g_push_kind, 8
+        .quad   g_push_title, 8
 Ltab_vars_end:
 
         .section __DATA,__objc_imageinfo,regular,no_dead_strip

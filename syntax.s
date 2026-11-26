@@ -2494,6 +2494,12 @@ l_map_base:
         MAP ".editorconfig", LG_INI
         MAP ".npmrc", LG_INI
         MAP ".env", LG_INI
+        MAP ".env.example", LG_INI
+        MAP ".env.sample", LG_INI
+        MAP ".env.local", LG_INI
+        MAP ".env.development", LG_INI
+        MAP ".env.production", LG_INI
+        MAP ".env.test", LG_INI
         MAP ".babelrc", LG_JSON
         MAP ".eslintrc", LG_JSON
         MAP ".prettierrc", LG_JSON

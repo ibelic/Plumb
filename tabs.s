@@ -294,7 +294,8 @@ _tab_present:
         MSG     "setTitle:"
         ldr     x2, [x19, #T_FOCUS]             // where the typing went last time
         cbnz    x2, 1f
-        LOAD    x2, g_msg_field
+        bl      _default_focus                  // (or the shown sidebar's choice)
+        mov     x2, x0
 1:      LOAD    x0, g_window
         MSG     "makeFirstResponder:"
         bl      _win_min_size
@@ -384,6 +385,12 @@ _tab_close:
         ENTER
         mov     x19, x0
         cbz     x19, 9f
+        mov     x0, x19                         // unsaved edits in its editor?
+        ADDR    x1, g_explorer
+        bl      _tab_var
+        ldr     x0, [x0]
+        bl      _ex_confirm
+        cbz     x0, 9f
         LOAD    x9, g_cur
         cmp     x19, x9
         b.ne    3f
@@ -512,7 +519,7 @@ _tab_index:
 2:      mov     x0, x12
         ret
 
-// alert_not_repo(const char *path)
+// alert_not_repo(const char *path)       (it isn't a folder, or is gone)
         .p2align 2
 _alert_not_repo:
         ENTER
@@ -520,7 +527,7 @@ _alert_not_repo:
         CLS     x0, NSAlert
         MSG     "new"
         mov     x20, x0
-        NSSTR   x2, "Not a git repository"
+        NSSTR   x2, "Folder not found"
         MSG     "setMessageText:"
         mov     x0, x19
         bl      _nsstr_utf8
@@ -531,21 +538,23 @@ _alert_not_repo:
         MSG     "runModal"
         LEAVE
 
-// tab_open_path(const char *path)    a tab for the repository at path, right
-// of the current one with the current one's layout (or go to its tab)
+// tab_open_path(const char *path)    a tab for the repository at path (or the
+// folder, if it isn't in one), right of the current one with the current
+// one's layout (or go to its tab)
         .p2align 2
 _tab_open_path:
-        ENTER   64                              // [sp] buf   [sp + 32] layout
+        ENTER   64                              // [sp] buf  [sp + 24] no repo?  [sp + 32] layout
         mov     x19, x0
         ZBUF    0
         mov     x0, x19
         mov     x1, sp
-        bl      _git_toplevel
-        cbz     x0, 1f
+        bl      _resolve_folder
+        tbz     x0, #63, 1f
         mov     x0, x19
         bl      _alert_not_repo
         b       8f
-1:      ldr     x0, [sp]
+1:      str     x0, [sp, #24]
+        ldr     x0, [sp]
         bl      _tab_find_root                  // already open: go there
         cbz     x0, 2f
         bl      _tab_select
@@ -563,6 +572,8 @@ _tab_open_path:
         ldr     x0, [sp]
         mov     x1, x20
         bl      _tab_new
+        ldr     x0, [sp, #24]
+        bl      _tab_set_norepo
         add     x0, sp, #32
         bl      _layout_set
         LOAD    x0, g_window
@@ -1630,8 +1641,24 @@ _m_win_should_close:
         bl      _NSBeep
         mov     x0, #0
         LEAVE
-1:      mov     x0, #1
+1:      bl      _ex_confirm_all                 // unsaved edits? (0: keep the window)
         LEAVE
+
+// tab_root_changed()      the active tab's repository root moved (git init
+// resolved a symlink in the folder's path)
+        .globl  _tab_root_changed
+        .p2align 2
+_tab_root_changed:
+        ENTER
+        LOAD    x19, g_cur
+        cbz     x19, 9f
+        bl      _git_root
+        str     x0, [x19, #T_ROOT]
+        bl      _nsstr_utf8
+        mov     x2, x0
+        ldr     x0, [x19, #T_ITEM]
+        MSG     "setToolTip:"
+9:      LEAVE
 
 // - applicationWillTerminate:
         .p2align 2
@@ -1744,17 +1771,18 @@ _session_save:
 // tab tab_restore_one(const char *path, NSDictionary *saved or nil)
 // A tab for path (with the saved layout and message), put away until it's
 // shown; the tab that's already open for that repository; or 0 if path
-// isn't in a git work tree (any more).
+// isn't a folder (any more).
         .p2align 2
 _tab_restore_one:
-        ENTER   32
+        ENTER   32                              // [sp] buf   [sp + 24] no repo?
         mov     x19, x0
         mov     x20, x1
         ZBUF    0
         mov     x0, x19
         mov     x1, sp
-        bl      _git_toplevel
-        cbnz    x0, 8f
+        bl      _resolve_folder
+        tbnz    x0, #63, 8f
+        str     x0, [sp, #24]
         ldr     x0, [sp]
         bl      _tab_find_root
         mov     x21, x0
@@ -1766,6 +1794,8 @@ _tab_restore_one:
         mov     x1, #-1
         bl      _tab_new
         mov     x21, x0
+        ldr     x0, [sp, #24]
+        bl      _tab_set_norepo
         cbz     x20, 2f
         mov     x0, x20
         bl      _tab_apply
@@ -2117,7 +2147,7 @@ Lbadge_dim:             .double 0.55    // a background tab's badge
 // The ? popover: "#HEADING", or "keys<tab>what they do"
 Lhelp:
         .ascii  "#TABS\n"
-        .ascii  "⌘T  or  +\tOpen a repository in a new tab\n"
+        .ascii  "⌘T  or  +\tOpen a repository (or any folder) in a new tab\n"
         .ascii  "⌃Tab   ⌃⇧Tab\tNext / previous tab (or ⇧⌘]  ⇧⌘[)\n"
         .ascii  "Click a tab\tShow it; its number is how many files changed\n"
         .ascii  "⌘W  or  ×\tClose the tab (a middle click on it does too)\n"
@@ -2127,10 +2157,18 @@ Lhelp:
         .ascii  "Return\tNew line in the message\n"
         .ascii  "Drag  ◢\tResize the message box (double-click resets it)\n"
         .ascii  "Push\tPush the branch (and set its upstream if it's new)\n"
+        .ascii  "Publish Branch\tNo origin yet: a new private or public GitHub repository\n"
         .ascii  "#CHANGES\n"
+        .ascii  "⌃⇧G\tShow Source Control (the activity bar on the left)\n"
         .ascii  "Click a file\tSee its changes; it jumps to the first one\n"
         .ascii  "Preview\tShow a Markdown file rendered\n"
+        .ascii  "⌘F\tFind in the diff (⌘G next, ⇧⌘G previous)\n"
         .ascii  "⌘R\tRefresh (it also updates when files change on disk)\n"
+        .ascii  "#EXPLORER\n"
+        .ascii  "⇧⌘E\tShow the Explorer: the folder's files\n"
+        .ascii  "Click a file\tEdit it; Return keeps the indentation\n"
+        .ascii  "⌘S\tSave the file (it asks before unsaved edits get lost)\n"
+        .ascii  "Right-click\tNew file or folder, rename, move to the Trash\n"
         .ascii  "#GITHUB ACTIONS\n"
         .ascii  "Click a run or job\tIts log, or its live progress while it runs\n"
         .ascii  "Double-click\tOpen it on GitHub (right-click works too)\n"
