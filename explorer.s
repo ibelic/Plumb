@@ -31,6 +31,12 @@
 // Return keeps the line's indentation. ⌘S saves (main.s). Before unsaved
 // edits would be lost (another file, closing the tab, quitting) it asks.
 // When the file changes on disk and has no unsaved edits, it's read again.
+//
+// A remote folder (root "ssh://host/path") works the same: listing, reading,
+// saving, creating, renaming and deleting are small shell scripts run there
+// (git.s runs them over ssh). While its host can't be reached (ex_hold),
+// nothing asks it; the tree reloads and a file waiting to be opened opens
+// when it's back. There's no Trash or Finder on the host: delete is final.
 // A Markdown file can be shown rendered instead (Preview, ⇧⌘V), with the
 // renderer of main.s's Source Control preview; Preview stays on for the
 // next Markdown file, like there.
@@ -67,7 +73,10 @@
 .equ X_PBTN,   232      // the Preview button (shown for Markdown files)
 .equ X_PTV,    240      // the rendered page: an NSTextView
 .equ X_PSCROLL, 248     // its scroll view (in the editor's place)
-.equ X_SIZE,   256
+.equ X_REMOTE, 256      // 1: the folder is on an ssh host (ssh://…)
+.equ X_HOLD,   264      // 1: (remote) the host isn't reachable: don't ask it
+.equ X_PENDING, 272     // NSString: a file to open once it is       (retained)
+.equ X_SIZE,   280
 
 .equ HDR_H,     36      // header row above the tree
 .equ ED_TOP,    44      // path label + separator above the editor
@@ -122,6 +131,9 @@ _ex_new:
         MSG     "retain"
         str     x0, [x20, #X_ROOT]
         str     x24, [x20, #X_REPO]
+        mov     x0, x23
+        bl      _is_remote_root
+        str     x0, [x20, #X_REMOTE]
         mov     x9, #1
         str     x9, [x20, #X_STALE]
         mov     x9, #4                          // NSUTF8StringEncoding
@@ -894,6 +906,9 @@ _ex_set_root:
         mov     x0, x9
         bl      _objc_release
         str     x21, [x19, #X_REPO]
+        mov     x0, x20
+        bl      _is_remote_root
+        str     x0, [x19, #X_REMOTE]
         ldr     x0, [x19, #X_STATUS]
         MSG     "removeAllObjects"
         mov     x9, #1
@@ -1002,7 +1017,18 @@ _ex_open:
         mov     x0, x20
         MSG     "length"
         cbz     x0, 9f
-        ldr     x0, [x19, #X_ROOT]
+        ldr     x9, [x19, #X_REMOTE]            // remote: as it is (ex_load says if it
+        cbz     x9, 1f                          // can't), or once the host answers
+        ldr     x9, [x19, #X_HOLD]
+        cbz     x9, 2f
+        mov     x0, x20
+        MSG     "retain"
+        ldr     x9, [x19, #X_PENDING]
+        str     x0, [x19, #X_PENDING]
+        mov     x0, x9
+        bl      _objc_release
+        b       9f
+1:      ldr     x0, [x19, #X_ROOT]
         mov     x2, x20
         MSG     "stringByAppendingPathComponent:"
         mov     x21, x0
@@ -1016,7 +1042,7 @@ _ex_open:
         b.eq    9f
         ldrb    w9, [sp]
         cbnz    w9, 9f
-        mov     x0, x19
+2:      mov     x0, x19
         mov     x1, x20
         bl      _ex_load
         mov     x0, x19
@@ -1137,22 +1163,22 @@ _ex_list:
         mov     x0, x20
         MSG     "length"
         mov     x27, x0                         // 0: the top
-        ldr     x0, [x19, #X_ROOT]
-        cbz     x27, 1f
-        mov     x2, x20
-        MSG     "stringByAppendingPathComponent:"
-1:      mov     x21, x0                         // the folder's absolute path
         ldr     x0, [x19, #X_IGNORED]           // inside an ignored folder: all ignored
         mov     x2, x20
         MSG     "containsObject:"
         and     x28, x0, #1
-        CLS     x0, NSFileManager
-        MSG     "defaultManager"
-        mov     x22, x0
-        mov     x2, x21
-        mov     x3, #0
-        MSG     "contentsOfDirectoryAtPath:error:"
-        mov     x23, x0                         // names (nil if unreadable)
+        ldr     x9, [x19, #X_REMOTE]            // "d<name>" / "f<name>" entries
+        cbz     x9, 1f
+        mov     x0, x19
+        mov     x1, x20
+        bl      _ex_list_remote
+        b       2f
+1:      ldr     x0, [x19, #X_ROOT]
+        cbz     x27, 11f
+        mov     x2, x20
+        MSG     "stringByAppendingPathComponent:"
+11:     bl      _ex_list_local
+2:      mov     x23, x0
         CLS     x0, NSMutableArray
         MSG     "array"
         mov     x24, x0                         // folders
@@ -1168,6 +1194,9 @@ Lel_loop:
         mov     x0, x23
         mov     x2, x26
         MSG     "objectAtIndex:"
+        str     x0, [sp, #24]                   // "d<name>"
+        mov     x2, #1
+        MSG     "substringFromIndex:"
         str     x0, [sp]                        // name
         NSSTR   x2, ".git"
         MSG     "isEqualToString:"
@@ -1178,10 +1207,6 @@ Lel_loop:
         MSG     "isEqualToString:"
         tst     w0, #0xff
         b.ne    Lel_loop
-        mov     x0, x21
-        ldr     x2, [sp]
-        MSG     "stringByAppendingPathComponent:"
-        str     x0, [sp, #8]                    // absolute path
         ldr     x0, [sp]
         cbz     x27, 2f
         mov     x0, x20
@@ -1195,12 +1220,12 @@ Lel_loop:
         mov     x2, x0
         ldr     x0, [x19, #X_IGNORED]
         MSG     "addObject:"
-3:      strb    wzr, [sp, #24]
-        mov     x0, x22
-        ldr     x2, [sp, #8]
-        add     x3, sp, #24
-        MSG     "fileExistsAtPath:isDirectory:"
-        ldrb    w9, [sp, #24]
+3:      ldr     x0, [sp, #24]
+        mov     x2, #0
+        MSG     "characterAtIndex:"
+        and     w9, w0, #0xffff
+        cmp     w9, #'d'
+        cset    w9, eq
         ldr     x2, [sp, #16]
         ldr     x0, [x19, #X_DIRS]
         cbz     w9, 4f
@@ -1225,12 +1250,281 @@ Lel_done:
         mov     x0, x24
         LEAVE
 
+// NSArray *ex_list_local(NSString *folder)      "d<name>" / "f<name>" entries
+        .p2align 2
+_ex_list_local:
+        ENTER   16
+        mov     x19, x0
+        CLS     x0, NSMutableArray
+        MSG     "array"
+        mov     x20, x0
+        CLS     x0, NSFileManager
+        MSG     "defaultManager"
+        mov     x21, x0
+        mov     x2, x19
+        mov     x3, #0
+        MSG     "contentsOfDirectoryAtPath:error:"
+        mov     x22, x0                         // (nil if unreadable)
+        MSG     "count"
+        mov     x23, x0
+        mov     x24, #0
+1:      cmp     x24, x23
+        b.hs    9f
+        mov     x0, x22
+        mov     x2, x24
+        MSG     "objectAtIndex:"
+        mov     x25, x0
+        add     x24, x24, #1
+        mov     x2, x0
+        mov     x0, x19
+        MSG     "stringByAppendingPathComponent:"
+        mov     x2, x0
+        strb    wzr, [sp]
+        mov     x0, x21
+        mov     x3, sp
+        MSG     "fileExistsAtPath:isDirectory:"
+        ldrb    w9, [sp]
+        NSSTR   x0, "f"
+        cbz     w9, 2f
+        NSSTR   x0, "d"
+2:      mov     x2, x25
+        MSG     "stringByAppendingString:"
+        mov     x2, x0
+        mov     x0, x20
+        MSG     "addObject:"
+        b       1b
+9:      mov     x0, x20
+        LEAVE
+
+// NSArray *ex_list_remote(fields, NSString *path)     the same, from the host
+// (nothing while it can't be reached)
+        .p2align 2
+_ex_list_remote:
+        ENTER   32
+        mov     x19, x0
+        mov     x20, x1
+        CLS     x0, NSMutableArray
+        MSG     "array"
+        mov     x21, x0
+        ldr     x9, [x19, #X_HOLD]
+        cbnz    x9, 9f
+        ZBUF    0
+        mov     x0, x20
+        MSG     "length"
+        CSTR    x2, "."
+        cbz     x0, 1f
+        mov     x0, x20
+        MSG     "UTF8String"
+        mov     x2, x0
+1:      mov     x0, x19
+        ADDR    x1, Lex_ls
+        mov     x3, #0
+        mov     x4, sp
+        mov     x5, #0
+        mov     x6, #0
+        bl      _ex_sh
+        cbnz    x0, 8f
+        ldp     x22, x23, [sp]                  // NUL-separated entries
+        add     x23, x22, x23
+2:      cmp     x22, x23
+        b.hs    8f
+        mov     x0, x22
+        mov     w1, #0
+        sub     x2, x23, x22
+        bl      _memchr
+        cbnz    x0, 3f
+        mov     x0, x23
+3:      mov     x24, x0
+        sub     x1, x24, x22
+        cmp     x1, #2
+        b.lo    4f
+        mov     x0, x22
+        bl      _nsstr_bytes
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "addObject:"
+4:      add     x22, x24, #1
+        b       2b
+8:      mov     x0, sp
+        bl      _buf_free
+9:      mov     x0, x21
+        LEAVE
+
+// i64 ex_sh(fields, const char *script, const char *arg1, const char *arg2 or 0,
+//           buf *out, u64 flags, const char *input)
+// sh -c SCRIPT sh ARG1 [ARG2] in the folder (on its host, for a remote one)
+        .p2align 2
+_ex_sh:
+        ENTER   64                              // argv at [sp]
+        mov     x19, x0
+        mov     x23, x1
+        mov     x24, x2
+        mov     x25, x3
+        mov     x20, x4
+        mov     x21, x5
+        mov     x22, x6
+        CSTR    x9, "sh"
+        str     x9, [sp]
+        CSTR    x9, "-c"
+        str     x9, [sp, #8]
+        str     x23, [sp, #16]                  // the script
+        CSTR    x9, "sh"
+        str     x9, [sp, #24]                   // $0
+        str     x24, [sp, #32]                  // $1
+        str     x25, [sp, #40]                  // $2 (0: the end)
+        str     xzr, [sp, #48]
+        ldr     x0, [x19, #X_ROOT]
+        MSG     "UTF8String"
+        mov     x1, sp
+        mov     x2, x20
+        mov     x3, x21
+        mov     x4, x22
+        bl      _git_run_in
+        LEAVE
+
+// ex_hold(explorer, u64 hold)      (remote) its host can't be reached (1), or
+// can again (0): then the file waiting to be opened, and the tree
+        .globl  _ex_hold
+        .p2align 2
+_ex_hold:
+        ENTER
+        cbz     x0, 9f
+        mov     x20, x1
+        bl      _object_getIndexedIvars
+        mov     x19, x0
+        str     x20, [x19, #X_HOLD]
+        cbnz    x20, 9f
+        ldr     x21, [x19, #X_PENDING]
+        cbz     x21, 1f
+        str     xzr, [x19, #X_PENDING]
+        mov     x0, x19
+        mov     x1, x21
+        bl      _ex_load
+        mov     x0, x19
+        ldr     x1, [x19, #X_FILE]
+        bl      _ex_reveal
+        mov     x0, x21
+        bl      _objc_release
+1:      ldr     x9, [x19, #X_SHOWN]
+        cbz     x9, 9f
+        ldr     x9, [x19, #X_STALE]
+        cbz     x9, 9f
+        mov     x0, x19
+        bl      _ex_reload
+9:      LEAVE
+
+// NSData *ex_read(fields, NSString *path)      a file's bytes (a remote one:
+// up to 4 MB + 1, from its host), or nil
+        .p2align 2
+_ex_read:
+        ENTER   32
+        mov     x19, x0
+        mov     x20, x1
+        ldr     x9, [x19, #X_REMOTE]
+        cbnz    x9, 1f
+        ldr     x0, [x19, #X_ROOT]
+        mov     x2, x20
+        MSG     "stringByAppendingPathComponent:"
+        mov     x2, x0
+        CLS     x0, NSData
+        MSG     "dataWithContentsOfFile:"
+        LEAVE
+1:      mov     x0, #0
+        ldr     x9, [x19, #X_HOLD]
+        cbnz    x9, 9f
+        ZBUF    0
+        mov     x0, x20
+        MSG     "UTF8String"
+        mov     x2, x0
+        mov     x0, x19
+        ADDR    x1, Lex_cat
+        mov     x3, #0
+        mov     x4, sp
+        mov     x5, #0
+        mov     x6, #0
+        bl      _ex_sh
+        mov     x21, #0
+        cbnz    x0, 2f
+        CLS     x0, NSData
+        ldp     x2, x3, [sp]
+        MSG     "dataWithBytes:length:"
+        mov     x21, x0
+2:      mov     x0, sp
+        bl      _buf_free
+        mov     x0, x21
+9:      LEAVE
+
+// u64 ex_write(fields, NSString *path, NSData *data)      1 if written (in
+// place: links and permissions stay; a remote one only once it all arrived)
+        .p2align 2
+_ex_write:
+        ENTER   32
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        ldr     x9, [x19, #X_REMOTE]
+        cbnz    x9, 1f
+        ldr     x0, [x19, #X_ROOT]
+        mov     x2, x20
+        MSG     "stringByAppendingPathComponent:"
+        mov     x2, x0
+        mov     x0, x21
+        mov     x3, #0
+        mov     x4, #0
+        MSG     "writeToFile:options:error:"
+        and     x0, x0, #1
+        LEAVE
+1:      mov     x0, #0
+        ldr     x9, [x19, #X_HOLD]
+        cbnz    x9, 9f
+        bl      _NSTemporaryDirectory           // the bytes, for ssh's input
+        NSSTR   x2, "plumb-save"
+        MSG     "stringByAppendingPathComponent:"
+        mov     x22, x0
+        mov     x0, x21
+        mov     x2, x22
+        mov     x3, #0
+        MSG     "writeToFile:atomically:"
+        tst     w0, #0xff
+        mov     x0, #0
+        b.eq    9f
+        ZBUF    0
+        mov     x0, x22
+        MSG     "fileSystemRepresentation"
+        mov     x23, x0
+        mov     x0, x20
+        MSG     "UTF8String"
+        mov     x2, x0
+        mov     x0, x19
+        ADDR    x1, Lex_save
+        mov     x3, #0
+        mov     x4, sp
+        mov     x5, #2                          // input: the file
+        mov     x6, x23
+        bl      _ex_sh
+        mov     x24, x0
+        mov     x0, sp
+        bl      _buf_free
+        CLS     x0, NSFileManager
+        MSG     "defaultManager"
+        mov     x2, x22
+        mov     x3, #0
+        MSG     "removeItemAtPath:error:"
+        cmp     x24, #0
+        cset    x0, eq
+9:      LEAVE
+
 // ex_reload(fields)     read the folders again (keeps expansion, selection)
         .p2align 2
 _ex_reload:
         ENTER
         mov     x19, x0
-        str     xzr, [x19, #X_STALE]
+        ldr     x9, [x19, #X_HOLD]              // (its host can't be reached: later)
+        cbz     x9, 0f
+        mov     x9, #1
+        str     x9, [x19, #X_STALE]
+        LEAVE
+0:      str     xzr, [x19, #X_STALE]
         mov     x9, #1
         str     x9, [x19, #X_BUSY]
         ldr     x0, [x19, #X_OUTLINE]           // what's selected now
@@ -1660,7 +1954,7 @@ _m_ex_new_folder:
 // the selected (or right-clicked) folder; a new file opens in the editor
         .p2align 2
 _ex_create:
-        ENTER   16
+        ENTER   48                              // [sp] the name   [sp + 16] output
         mov     x21, x1
         mov     x22, x2
         bl      _object_getIndexedIvars
@@ -1712,14 +2006,40 @@ _ex_create:
         mov     x2, x26
         MSG     "stringByAppendingPathComponent:"
         mov     x27, x0                         // absolute
-        CLS     x0, NSFileManager
+        ldr     x9, [x20, #X_REMOTE]            // remote: Lex_new does it there
+        cbz     x9, 3f
+        stp     xzr, xzr, [sp, #16]
+        str     xzr, [sp, #32]
+        mov     x0, x26
+        MSG     "UTF8String"
+        mov     x2, x0
+        CSTR    x3, "f"
+        cbz     x22, 31f
+        CSTR    x3, "d"
+31:     mov     x0, x20
+        ADDR    x1, Lex_new
+        add     x4, sp, #16
+        mov     x5, #1
+        mov     x6, #0
+        bl      _ex_sh
+        mov     x21, x0
+        add     x0, sp, #16
+        bl      _buf_free
+        cbz     x21, 7f
+        cmp     x21, #17
+        b.eq    32f
+        USTR    "Couldn't create it."
+        mov     x1, x26
+        bl      _show_alert
+        b       9f
+3:      CLS     x0, NSFileManager
         MSG     "defaultManager"
         mov     x28, x0
         mov     x2, x27
         MSG     "fileExistsAtPath:"
         tst     w0, #0xff
         b.eq    4f
-        USTR    "That name is already taken."
+32:     USTR    "That name is already taken."
         mov     x1, x26
         bl      _show_alert
         b       9f
@@ -1775,7 +2095,7 @@ _ex_create:
 // - exRename:      right-click menu
         .p2align 2
 _m_ex_rename:
-        ENTER   16
+        ENTER   48                              // [sp] the name   [sp + 16] output
         mov     x21, x2
         bl      _object_getIndexedIvars
         mov     x20, x0
@@ -1819,6 +2139,34 @@ _m_ex_rename:
         mov     x2, x25
         MSG     "stringByAppendingPathComponent:"
         mov     x27, x0
+        ldr     x9, [x20, #X_REMOTE]            // remote: Lex_mv does it there
+        cbz     x9, Lrn_local
+        stp     xzr, xzr, [sp, #16]
+        str     xzr, [sp, #32]
+        mov     x0, x22
+        MSG     "UTF8String"
+        mov     x28, x0
+        mov     x0, x25
+        MSG     "UTF8String"
+        mov     x3, x0
+        mov     x2, x28
+        mov     x0, x20
+        ADDR    x1, Lex_mv
+        add     x4, sp, #16
+        mov     x5, #1
+        mov     x6, #0
+        bl      _ex_sh
+        mov     x24, x0
+        add     x0, sp, #16
+        bl      _buf_free
+        cbz     x24, 3f
+        cmp     x24, #17
+        b.eq    Lrn_taken
+        USTR    "Couldn't rename it."
+        mov     x1, x26
+        bl      _show_alert
+        b       9f
+Lrn_local:
         CLS     x0, NSFileManager
         MSG     "defaultManager"
         mov     x28, x0
@@ -1831,6 +2179,7 @@ _m_ex_rename:
         MSG     "fileExistsAtPath:"
         tst     w0, #0xff
         b.eq    2f
+Lrn_taken:
         USTR    "That name is already taken."
         mov     x1, x25
         bl      _show_alert
@@ -1878,7 +2227,7 @@ _m_ex_rename:
 // - exTrash:      right-click menu (asks first)
         .p2align 2
 _m_ex_trash:
-        ENTER
+        ENTER   32                              // [sp] output (remote)
         mov     x21, x2
         bl      _object_getIndexedIvars
         mov     x20, x0
@@ -1891,8 +2240,11 @@ _m_ex_trash:
 1:      CLS     x0, NSAlert
         MSG     "new"
         mov     x23, x0
+        ldr     x25, [x20, #X_REMOTE]
         USTR    "Move “"
-        mov     x24, x0
+        cbz     x25, 11f
+        USTR    "Delete “"
+11:     mov     x24, x0
         mov     x0, x22
         MSG     "lastPathComponent"
         mov     x2, x0
@@ -1900,7 +2252,9 @@ _m_ex_trash:
         MSG     "stringByAppendingString:"
         mov     x24, x0
         USTR    "” to the Trash?"
-        mov     x2, x0
+        cbz     x25, 12f
+        USTR    "”?"
+12:     mov     x2, x0
         mov     x0, x24
         MSG     "stringByAppendingString:"
         mov     x2, x0
@@ -1908,10 +2262,14 @@ _m_ex_trash:
         MSG     "setMessageText:"
         mov     x0, x23
         NSSTR   x2, "You can put it back from the Trash in Finder."
-        MSG     "setInformativeText:"
+        cbz     x25, 13f
+        NSSTR   x2, "It's on the server, which has no Trash: it's deleted for good."
+13:     MSG     "setInformativeText:"
         mov     x0, x23
         NSSTR   x2, "Move to Trash"
-        MSG     "addButtonWithTitle:"
+        cbz     x25, 14f
+        NSSTR   x2, "Delete"
+14:     MSG     "addButtonWithTitle:"
         mov     x0, x23
         NSSTR   x2, "Cancel"
         MSG     "addButtonWithTitle:"
@@ -1921,7 +2279,28 @@ _m_ex_trash:
         MSGTO   x23, "release"
         cmp     x24, #1000
         b.ne    9f
-        ldr     x0, [x20, #X_ROOT]
+        cbz     x25, 15f                        // remote: Lex_rm
+        stp     xzr, xzr, [sp]
+        str     xzr, [sp, #16]
+        mov     x0, x22
+        MSG     "UTF8String"
+        mov     x2, x0
+        mov     x0, x20
+        ADDR    x1, Lex_rm
+        mov     x3, #0
+        mov     x4, sp
+        mov     x5, #1
+        mov     x6, #0
+        bl      _ex_sh
+        mov     x24, x0
+        mov     x0, sp
+        bl      _buf_free
+        cbz     x24, 2f
+        USTR    "Couldn't delete it."
+        mov     x1, x22
+        bl      _show_alert
+        b       9f
+15:     ldr     x0, [x20, #X_ROOT]
         mov     x2, x22
         MSG     "stringByAppendingPathComponent:"
         mov     x2, x0
@@ -1960,7 +2339,11 @@ _m_ex_reveal:
         mov     x1, x21
         bl      _ex_target
         mov     x22, x0
-        ldr     x0, [x20, #X_ROOT]
+        ldr     x9, [x20, #X_REMOTE]            // (on a remote host: no Finder there)
+        cbz     x9, 0f
+        bl      _NSBeep
+        LEAVE
+0:      ldr     x0, [x20, #X_ROOT]
         cbz     x22, 1f
         mov     x2, x22
         MSG     "stringByAppendingPathComponent:"
@@ -2246,12 +2629,9 @@ _ex_load:
         mov     x0, x9
         bl      _objc_release
         ldr     x20, [x19, #X_FILE]
-        ldr     x0, [x19, #X_ROOT]
-        mov     x2, x20
-        MSG     "stringByAppendingPathComponent:"
-        mov     x2, x0
-        CLS     x0, NSData
-        MSG     "dataWithContentsOfFile:"
+        mov     x0, x19
+        mov     x1, x20
+        bl      _ex_read
         mov     x21, x0
         cbnz    x21, 1f
         USTR    "This file can't be read."
@@ -2539,12 +2919,9 @@ _ex_check_disk:
         cbz     x9, 9f
         ldr     x9, [x19, #X_DIRTY]
         cbnz    x9, 9f
-        ldr     x0, [x19, #X_ROOT]
-        ldr     x2, [x19, #X_FILE]
-        MSG     "stringByAppendingPathComponent:"
-        mov     x2, x0
-        CLS     x0, NSData
-        MSG     "dataWithContentsOfFile:"
+        mov     x0, x19
+        ldr     x1, [x19, #X_FILE]
+        bl      _ex_read
         cbz     x0, 9f                          // gone: keep showing it
         mov     x20, x0
         MSG     "length"
@@ -2622,14 +2999,21 @@ _ex_save:
         ldr     x2, [x19, #X_FILE]
         MSG     "stringByAppendingPathComponent:"
         mov     x22, x0
-        mov     x2, x0
-        mov     x0, x21
-        mov     x3, #0                          // in place: keeps links, permissions
-        mov     x4, #0
-        MSG     "writeToFile:options:error:"
-        tst     w0, #0xff
-        b.ne    2f
-        USTR    "Couldn't save the file."
+        mov     x0, x19
+        ldr     x1, [x19, #X_FILE]
+        mov     x2, x21
+        bl      _ex_write
+        cbnz    x0, 2f
+        ldr     x9, [x19, #X_HOLD]
+        cbz     x9, 1f
+        USTR    "Your edits are still here: save again when Plumb can reach the server (it keeps trying)."
+        mov     x22, x0
+        USTR    "Plumb can't reach the server right now, so the file isn't saved."
+        mov     x1, x22
+        bl      _show_alert
+        mov     x0, #0
+        b       9f
+1:      USTR    "Couldn't save the file."
         mov     x1, x22
         bl      _show_alert
         mov     x0, #0
@@ -3194,6 +3578,24 @@ _show_alert:
 Lbig:           .double 1.0e7           // "unlimited" text container width
 Lcolor_delay:   .double 0.15            // seconds of no typing before new colors
 Lcode_colors:   .byte   COL_ST_M, COL_ST_A, COL_ST_C, COL_ST_D
+
+// What a remote folder's host runs (ex_sh: sh -c SCRIPT sh $1 $2, in the folder)
+Lex_ls:                                         // folder $1: "d<name>" / "f<name>", NUL-separated
+        .ascii  "cd -- \"$1\" 2>/dev/null || exit 1\n"
+        .ascii  "for f in * .[!.]* ..?*; do\n"
+        .ascii  "  if [ -d \"$f\" ]; then printf 'd%s\\000' \"$f\"\n"
+        .ascii  "  elif [ -e \"$f\" ] || [ -L \"$f\" ]; then printf 'f%s\\000' \"$f\"; fi\n"
+        .asciz  "done\n"
+Lex_cat:                                        // file $1, up to 4 MB + 1
+        .asciz  "exec head -c 4194305 -- \"$1\""
+Lex_save:                                       // input -> file $1, once it all arrived
+        .asciz  "cat > \"$1.plumb-save\" && cat -- \"$1.plumb-save\" > \"$1\"; s=$?; rm -f -- \"$1.plumb-save\"; exit $s"
+Lex_new:                                        // a new folder (d) or file $1; 17: taken
+        .asciz  "[ -e \"$1\" ] && exit 17; if [ \"$2\" = d ]; then mkdir -p -- \"$1\"; else mkdir -p -- \"$(dirname -- \"$1\")\" && : > \"$1\"; fi"
+Lex_mv:                                         // rename $1 to $2; 17: taken
+        .asciz  "[ -e \"$2\" ] && exit 17; mv -- \"$1\" \"$2\""
+Lex_rm:                                         // delete $1 (and what's in it)
+        .asciz  "rm -rf -- \"$1\""
 
         .data
         .p2align 3

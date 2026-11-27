@@ -48,11 +48,14 @@ _git_root:
         ret
 
 // --------------------------------------------------------------------
-// i64 git_run_in(const char *cwd, const char **argv, buf *out, u64 flags)
+// i64 git_run_in(const char *cwd, const char **argv, buf *out, u64 flags
+//                [, const char *input])
 //   argv[0] is the program ("git", "gh"), looked up in PATH.
 //   flags bit 0: capture stderr as well (otherwise it goes to /dev/null)
+//   flags bit 1: input = a file for its standard input (else /dev/null)
 //   Appends output to `out` (NUL-terminated). Returns the exit status,
 //   or -1 if the program could not be started or died from a signal.
+//   A cwd "ssh://host/path" runs it on that host, in that folder (ssh_run).
         .globl  _git_run_in
         .p2align 2
 _git_run_in:
@@ -63,15 +66,28 @@ _git_run_in:
         mov     x20, x1
         mov     x21, x2
         mov     x22, x3
-        mov     x0, sp
+        mov     x24, x4
+        mov     x0, x19                         // on another machine?
+        bl      _is_remote_root
+        cbz     x0, 0f
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        mov     x3, x22
+        mov     x4, x24
+        bl      _ssh_run
+        LEAVE
+0:      mov     x0, sp
         bl      _pipe
         cbnz    w0, Lgr_fail
         add     x0, sp, #8
         bl      _posix_spawn_file_actions_init
-        add     x0, sp, #8                      // stdin  <- /dev/null
+        add     x0, sp, #8                      // stdin  <- /dev/null (or the input)
         mov     w1, #0
         CSTR    x2, "/dev/null"
-        mov     w3, #0                          // O_RDONLY
+        tbz     x22, #1, Lgr_in
+        mov     x2, x24
+Lgr_in: mov     w3, #0                          // O_RDONLY
         mov     w4, #0
         bl      _posix_spawn_file_actions_addopen
         add     x0, sp, #8                      // stdout -> pipe
@@ -179,6 +195,257 @@ _git_run:
         mov     x1, x0
         LOAD    x0, _g_git_root
         b       _git_run_in
+
+// --------------------------------------------------------------------
+// Remote folders: a root "ssh://[user@]host[:port]/path" ("/~/path": in the
+// home folder) is on that host. Commands run there through ssh, in one
+// shared connection (ControlMaster, kept 10 minutes after the last command)
+// that never prompts (BatchMode: keys from the agent or ~/.ssh/config) and
+// gives up quickly on a dead network. gh runs here instead, for the GitHub
+// repository of the remote's origin (gh -R OWNER/NAME).
+
+// u64 is_remote_root(const char *root)       "ssh://…"?
+        .globl  _is_remote_root
+        .p2align 2
+_is_remote_root:
+        cbz     x0, 1f
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        CSTR    x1, "ssh://"
+        mov     x2, #6
+        bl      _strncmp
+        cmp     w0, #0
+        cset    x0, eq
+        ldp     x29, x30, [sp], #16
+        ret
+1:      mov     x0, #0
+        ret
+
+// sh_quote(buf *b, const char *s)      'single quoted' for a POSIX shell
+        .globl  _sh_quote
+        .p2align 2
+_sh_quote:
+        ENTER
+        mov     x19, x0
+        mov     x20, x1
+        mov     x0, x19
+        mov     w1, #0x27                       // '
+        bl      _buf_putc
+1:      ldrb    w21, [x20], #1
+        cbz     w21, 3f
+        cmp     w21, #0x27                      // a ' inside: '\''
+        b.ne    2f
+        mov     x0, x19
+        mov     w1, #0x27
+        bl      _buf_putc
+        mov     x0, x19
+        mov     w1, #0x5c                       // backslash
+        bl      _buf_putc
+        mov     x0, x19
+        mov     w1, #0x27
+        bl      _buf_putc
+2:      mov     x0, x19
+        mov     w1, w21
+        bl      _buf_putc
+        b       1b
+3:      mov     x0, x19
+        mov     w1, #0x27
+        bl      _buf_putc
+        LEAVE
+
+// i64 ssh_run(const char *root, const char **argv, buf *out, u64 flags, const char *input)
+// git_run_in for a remote root: ssh HOST -- "cd 'PATH' && ENV exec 'ARG'..."
+        .p2align 2
+_ssh_run:
+        ENTER   224                             // ssh's argv [sp]   the command [sp + 192]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        mov     x23, x4
+        add     x0, x19, #6                     // "ssh://HOST" | "/path"
+        mov     w1, #'/'
+        bl      _strchr
+        mov     x24, x0
+        cbnz    x24, 1f
+        mov     x0, x19
+        bl      _strlen
+        add     x24, x19, x0                    // (no path: "")
+1:      mov     x0, x19
+        sub     x1, x24, x19
+        bl      _strndup
+        mov     x25, x0                         // ssh's destination
+        ldr     x0, [x20]
+        CSTR    x1, "gh"
+        bl      _strcmp
+        cbz     w0, Lsr_gh
+        stp     xzr, xzr, [sp, #192]
+        str     xzr, [sp, #208]
+        ldrb    w9, [x24]
+        cbz     w9, 3f                          // no folder: the home folder
+        add     x0, sp, #192
+        CSTR    x1, "cd "
+        bl      _buf_puts
+        ldrb    w9, [x24, #1]                   // "/~/x": ~/'x' (the shell expands ~)
+        cmp     w9, #'~'
+        b.ne    2f
+        add     x0, sp, #192
+        mov     w1, #'~'
+        bl      _buf_putc
+        ldrb    w9, [x24, #2]
+        cbz     w9, 21f
+        add     x0, sp, #192
+        mov     w1, #'/'
+        bl      _buf_putc
+        add     x0, sp, #192
+        add     x1, x24, #3
+        bl      _sh_quote
+        b       21f
+2:      add     x0, sp, #192
+        mov     x1, x24
+        bl      _sh_quote
+21:     add     x0, sp, #192
+        CSTR    x1, " && "
+        bl      _buf_puts
+3:      add     x0, sp, #192                    // our git environment, there too
+        CSTR    x1, "GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_LITERAL_PATHSPECS=1 exec"
+        bl      _buf_puts
+        mov     x26, x20
+4:      ldr     x27, [x26], #8
+        cbz     x27, 5f
+        add     x0, sp, #192
+        mov     w1, #' '
+        bl      _buf_putc
+        add     x0, sp, #192
+        mov     x1, x27
+        bl      _sh_quote
+        b       4b
+5:      add     x0, sp, #192
+        bl      _buf_terminate
+        ARG     0, "ssh"
+        ARG     1, "-T"
+        ARG     2, "-o"
+        ARG     3, "BatchMode=yes"
+        ARG     4, "-o"
+        ARG     5, "ControlMaster=auto"
+        ARG     6, "-o"
+        ARG     7, "ControlPath=/tmp/plumb-%C"
+        ARG     8, "-o"
+        ARG     9, "ControlPersist=600"
+        ARG     10, "-o"
+        ARG     11, "ConnectTimeout=8"
+        ARG     12, "-o"
+        ARG     13, "ServerAliveInterval=10"
+        ARG     14, "-o"
+        ARG     15, "ServerAliveCountMax=2"
+        ARGR    16, x25
+        ARG     17, "--"
+        ldr     x9, [sp, #192]
+        ARGR    18, x9
+        ARGEND  19
+        mov     x0, #0
+        mov     x1, sp
+        mov     x2, x21
+        mov     x3, x22
+        mov     x4, x23
+        bl      _git_run_in
+        mov     x26, x0
+        add     x0, sp, #192
+        bl      _buf_free
+        b       Lsr_done
+Lsr_gh:                                         // gh: here, -R the origin's repository
+        stp     xzr, xzr, [sp, #192]
+        str     xzr, [sp, #208]
+        ARG     0, "git"
+        ARG     1, "remote"
+        ARG     2, "get-url"
+        ARG     3, "origin"
+        ARGEND  4
+        mov     x0, x19
+        mov     x1, sp
+        add     x2, sp, #192
+        mov     x3, #0
+        mov     x4, #0
+        bl      _ssh_run
+        mov     x27, x0
+        mov     x26, #0                         // gh's argv, + -R OWNER/NAME
+6:      ldr     x9, [x20, x26, lsl #3]
+        cbz     x9, 7f
+        str     x9, [sp, x26, lsl #3]
+        add     x26, x26, #1
+        cmp     x26, #16
+        b.lo    6b
+7:      cbnz    x27, 8f
+        ldr     x0, [sp, #192]
+        cbz     x0, 8f
+        bl      _gh_repo_of_url
+        cbz     x0, 8f
+        CSTR    x10, "-R"
+        str     x10, [sp, x26, lsl #3]
+        add     x26, x26, #1
+        str     x0, [sp, x26, lsl #3]
+        add     x26, x26, #1
+8:      str     xzr, [sp, x26, lsl #3]
+        mov     x0, #0
+        mov     x1, sp
+        mov     x2, x21
+        mov     x3, x22
+        mov     x4, x23
+        bl      _git_run_in
+        mov     x26, x0
+        add     x0, sp, #192
+        bl      _buf_free
+Lsr_done:
+        mov     x0, x25
+        bl      _free
+        mov     x0, x26
+        LEAVE
+
+// char *gh_repo_of_url(char *url)      "OWNER/NAME" of a GitHub remote URL
+// (git@github.com:o/n.git, https://github.com/o/n, ssh://git@github.com/o/n.git),
+// cut out of url in place; 0 if it isn't GitHub
+        .globl  _gh_repo_of_url
+        .p2align 2
+_gh_repo_of_url:
+        ENTER
+        CSTR    x1, "github.com"
+        bl      _strstr
+        cbz     x0, 8f
+        add     x19, x0, #10
+        ldrb    w9, [x19]
+        cmp     w9, #':'
+        b.eq    1f
+        cmp     w9, #'/'
+        b.ne    8f
+1:      add     x19, x19, #1
+        mov     x20, x19
+2:      ldrb    w9, [x20]                       // up to a space / newline / the end
+        cmp     w9, #' '
+        b.ls    3f
+        add     x20, x20, #1
+        b       2b
+3:      strb    wzr, [x20]
+        sub     x9, x20, x19
+        cbz     x9, 8f
+        ldrb    w10, [x20, #-1]                 // without a trailing "/"
+        cmp     w10, #'/'
+        b.ne    4f
+        sub     x20, x20, #1
+        strb    wzr, [x20]
+4:      sub     x9, x20, x19                    // and ".git"
+        cmp     x9, #4
+        b.ls    5f
+        ldr     w10, [x20, #-4]
+        mov     w11, #0x672e                    // ".git"
+        movk    w11, #0x7469, lsl #16
+        cmp     w10, w11
+        b.ne    5f
+        sub     x20, x20, #4
+        strb    wzr, [x20]
+5:      mov     x0, x19
+        LEAVE
+8:      mov     x0, #0
+        LEAVE
 
 // --------------------------------------------------------------------
 // void buf_trim(buf *b)       drop trailing whitespace / newlines
@@ -876,6 +1143,9 @@ _gh_publish:
         mov     x19, x0
         mov     x20, x1
         mov     x21, x2
+        LOAD    x0, _g_git_root                 // on another machine: see Lgp_remote
+        bl      _is_remote_root
+        cbnz    x0, Lgp_remote
         ARG     0, "gh"
         ARG     1, "repo"
         ARG     2, "create"
@@ -895,6 +1165,7 @@ _gh_publish:
         bl      _git_run
         mov     x22, x0
         cbz     x22, Lgp_ok
+Lgp_fail:                                       // (x22 = the status)
         mov     x0, x21
         mov     w1, #10
         bl      _buf_putc
@@ -999,6 +1270,81 @@ Lgp_ok:
         bl      _buf_free
         mov     x0, #0
         LEAVE
+// A remote repository: gh creates the GitHub repository here; the remote
+// host adds it as origin (git@github.com:OWNER/NAME.git: it pushes with its
+// own SSH key) and pushes the branch.
+Lgp_remote:
+        ARG     0, "gh"
+        ARG     1, "repo"
+        ARG     2, "create"
+        ARGR    3, x19
+        ARG     4, "--private"
+        cbz     x20, 1f
+        ARG     4, "--public"
+1:      ARGEND  5
+        mov     x0, #0
+        mov     x1, sp
+        mov     x2, x21
+        mov     x3, #1
+        bl      _git_run_in
+        mov     x22, x0
+        cbnz    x22, Lgp_fail
+        stp     xzr, xzr, [sp, #96]             // its URL -> OWNER/NAME
+        str     xzr, [sp, #112]
+        ldr     x0, [x21]
+        cbz     x0, Lgp_noremote
+        CSTR    x1, "https://github.com/"
+        bl      _strstr
+        cbz     x0, Lgp_noremote
+        bl      _strdup
+        mov     x23, x0
+        bl      _gh_repo_of_url
+        cbz     x0, Lgp_noremote
+        mov     x24, x0
+        add     x0, sp, #96
+        CSTR    x1, "git@github.com:"
+        bl      _buf_puts
+        add     x0, sp, #96
+        mov     x1, x24
+        bl      _buf_puts
+        add     x0, sp, #96
+        CSTR    x1, ".git"
+        bl      _buf_puts
+        add     x0, sp, #96
+        bl      _buf_terminate
+        mov     x0, x23
+        bl      _free
+        ARG     0, "git"
+        ARG     1, "remote"
+        ARG     2, "add"
+        ARG     3, "origin"
+        ldr     x9, [sp, #96]
+        ARGR    4, x9
+        ARGEND  5
+        mov     x0, sp
+        mov     x1, x21
+        mov     x2, #1
+        bl      _git_run
+        mov     x22, x0
+        add     x0, sp, #96
+        bl      _buf_free
+        cbnz    x22, Lgp_fail
+        ARG     0, "git"
+        ARG     1, "push"
+        ARG     2, "-u"
+        ARG     3, "origin"
+        ARG     4, "HEAD"
+        ARGEND  5
+        mov     x0, sp
+        mov     x1, x21
+        mov     x2, #1
+        bl      _git_run
+        mov     x22, x0
+        cbnz    x22, Lgp_fail
+        b       Lgp_ok
+Lgp_noremote:
+        mov     x22, #1
+        b       Lgp_fail
 
 // --------------------------------------------------------------------
 // (const u8 *line, u64 len) git_summary(const buf *out, i64 status, u64 want_last)

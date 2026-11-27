@@ -74,6 +74,8 @@
 .equ GAP_B,     5                       // title .. badge
 .equ BADGE_H,   16
 .equ BADGE_PAD, 10                      // badge width = text + this (at least BADGE_H)
+.equ ICON_W,    14                      // a remote tab's server icon, before the name
+.equ ICON_GAP,  5
 
         .text
 
@@ -247,6 +249,15 @@ _tab_new:
         str     x0, [x20, #T_ROOT]
         bl      _nsstr_utf8
         MSG     "lastPathComponent"
+        mov     x22, x0
+        ldr     x0, [x20, #T_ROOT]              // on a remote host: "name · host"
+        bl      _is_remote_root
+        cbz     x0, 0f
+        ldr     x0, [x20, #T_ROOT]
+        mov     x1, x22
+        bl      _remote_title
+        mov     x22, x0
+0:      mov     x0, x22
         MSG     "retain"
         str     x0, [x20, #T_TITLE]
         STORE   x20, g_cur
@@ -544,7 +555,7 @@ _alert_not_repo:
 // one's layout (or go to its tab)
         .p2align 2
 _tab_open_path:
-        ENTER   64                              // [sp] buf  [sp + 24] no repo?  [sp + 32] layout
+        ENTER   32                              // [sp] buf
         mov     x19, x0
         ZBUF    0
         mov     x0, x19
@@ -554,37 +565,59 @@ _tab_open_path:
         mov     x0, x19
         bl      _alert_not_repo
         b       8f
-1:      str     x0, [sp, #24]
+1:      mov     x1, x0
         ldr     x0, [sp]
+        bl      _tab_open_root
+8:      mov     x0, sp
+        bl      _buf_free
+        LEAVE
+
+// tab_open_root(const char *root, u64 norepo)     a tab for that root (local,
+// or "ssh://host/path") right of the current one, with the current one's
+// layout; or go to the tab that has it
+        .globl  _tab_open_root
+        .p2align 2
+_tab_open_root:
+        ENTER   32                              // [sp] layout
+        mov     x19, x0
+        mov     x21, x1
+        mov     x0, x19
         bl      _tab_find_root                  // already open: go there
         cbz     x0, 2f
         bl      _tab_select
         b       8f
-2:      stp     xzr, xzr, [sp, #32]
-        str     xzr, [sp, #48]
+2:      stp     xzr, xzr, [sp]
+        str     xzr, [sp, #16]
         LOAD    x9, g_cur
         cbz     x9, 3f
-        add     x0, sp, #32
+        mov     x0, sp
         bl      _layout_get
 3:      LOAD    x0, g_cur                       // right of the current tab
         bl      _tab_index
         add     x20, x0, #1
         bl      _tab_park
-        ldr     x0, [sp]
+        mov     x0, x19
         mov     x1, x20
         bl      _tab_new
-        ldr     x0, [sp, #24]
+        mov     x0, x21
         bl      _tab_set_norepo
-        add     x0, sp, #32
+        mov     x0, sp
         bl      _layout_set
         LOAD    x0, g_window
         mov     x2, #0
         MSG     "makeKeyAndOrderFront:"
         bl      _tab_start
         bl      _session_save
-8:      mov     x0, sp
-        bl      _buf_free
-        LEAVE
+8:      LEAVE
+
+// u64 tabs_full()      no room for another tab
+        .globl  _tabs_full
+        .p2align 2
+_tabs_full:
+        LOAD    x9, g_ntabs
+        cmp     x9, #MAX_TABS
+        cset    x0, hs
+        ret
 
 // ==================================================================== tab strip
 
@@ -672,6 +705,12 @@ _strip_build:
         bl      Lsb_attrs
         STORE   x0, g_attr_badge
 
+        NSSTR   x0, "labelColor"                // a remote tab's icon
+        bl      _remote_icon
+        STORE   x0, g_remote_icon_on
+        NSSTR   x0, "secondaryLabelColor"
+        bl      _remote_icon
+        STORE   x0, g_remote_icon_off
         CLS     x0, NSImage                     // the close button's ×
         NSSTR   x2, "xmark"
         NSSTR   x3, "Close Tab"
@@ -779,6 +818,41 @@ Lsb_attrs:
         ldp     x29, x30, [sp], #48
         ret
 
+// NSImage *remote_icon(NSString *colorName)      the server symbol, in that
+// NSColor (a class method's name, like labelColor)          (retained)
+        .p2align 2
+_remote_icon:
+        ENTER   16
+        bl      _NSSelectorFromString
+        mov     x1, x0
+        CLS     x0, NSColor
+        bl      _objc_msgSend
+        str     x0, [sp]
+        CLS     x0, NSArray
+        mov     x2, sp
+        mov     x3, #1
+        MSG     "arrayWithObjects:count:"
+        mov     x2, x0
+        CLS     x0, NSImageSymbolConfiguration
+        MSG     "configurationWithPaletteColors:"
+        mov     x19, x0
+        CLS     x0, NSImageSymbolConfiguration
+        FLOAT   d0, 10
+        ADDR    x9, Lweight_semibold
+        ldr     d1, [x9]
+        MSG     "configurationWithPointSize:weight:"
+        mov     x2, x19
+        MSG     "configurationByApplyingConfiguration:"
+        mov     x19, x0
+        CLS     x0, NSImage
+        NSSTR   x2, "server.rack"
+        NSSTR   x3, "Remote"
+        MSG     "imageWithSystemSymbolName:accessibilityDescription:"
+        mov     x2, x19
+        MSG     "imageWithSymbolConfiguration:"
+        MSG     "retain"
+        LEAVE
+
 // item_new(tab)      its view in the strip, with a close button
         .p2align 2
 _item_new:
@@ -847,7 +921,15 @@ _strip_layout:
         FLOAT   d1, (PAD_L + GAP_T + CLOSE_W + PAD_R)
         fadd    d0, d0, d1
         str     d0, [sp, #24]
-        ldr     x0, [x19, x22, lsl #3]          // + its badge
+        ldr     x9, [x19, x22, lsl #3]          // + a remote one's icon
+        ldr     x0, [x9, #T_ROOT]
+        bl      _is_remote_root
+        cbz     x0, 10f
+        ldr     d0, [sp, #24]
+        FLOAT   d1, (ICON_W + ICON_GAP)
+        fadd    d0, d0, d1
+        str     d0, [sp, #24]
+10:     ldr     x0, [x19, x22, lsl #3]          // + its badge
         bl      _tab_count
         bl      _badge_width
         ldr     d1, [sp, #24]
@@ -1080,13 +1162,37 @@ _m_item_draw:
         FLOAT   d1, GAP_B
         fadd    d0, d0, d1
         str     d0, [sp, #32]
-3:      FLOAT   d0, PAD_L                       // the name
+3:      str     xzr, [sp, #48]                  // a remote tab: its server icon
+        ldr     x0, [x20, #T_ROOT]
+        bl      _is_remote_root
+        cbz     x0, 31f
+        LOAD    x22, g_remote_icon_off
+        cbz     x21, 30f
+        LOAD    x22, g_remote_icon_on
+30:     mov     x0, x22
+        MSG     "size"
+        fmov    d2, d0
+        fmov    d3, d1
+        FLOAT   d4, ITEM_H                      // centered on the name
+        fsub    d4, d4, d3
+        fmov    d5, #0.5
+        fmul    d1, d4, d5
+        frintm  d1, d1
+        FLOAT   d0, PAD_L
+        mov     x0, x22
+        MSG     "drawInRect:"
+        FLOAT   d0, (ICON_W + ICON_GAP)
+        str     d0, [sp, #48]
+31:     FLOAT   d0, PAD_L                       // the name
+        ldr     d5, [sp, #48]
+        fadd    d0, d0, d5
         FLOAT   d1, 4
         ldr     d2, [sp, #16]
         FLOAT   d4, (PAD_L + GAP_T + CLOSE_W + PAD_R)
         fsub    d2, d2, d4
         ldr     d4, [sp, #32]
         fsub    d2, d2, d4
+        fsub    d2, d2, d5
         FLOAT   d3, 16
         LOAD    x2, g_attr_tab_off
         cbz     x21, 2f
@@ -2167,6 +2273,7 @@ Ltab_tint:              .double 0.22    // the active tab's accent tint
 Lhelp:
         .ascii  "#TABS\n"
         .ascii  "⌘T  or  +\tOpen a repository (or any folder) in a new tab\n"
+        .ascii  "⇧⌘O\tOpen a folder on another machine over SSH: pick a host, browse to it\n"
         .ascii  "⌃Tab   ⌃⇧Tab\tNext / previous tab (or ⇧⌘]  ⇧⌘[)\n"
         .ascii  "Click a tab\tShow it; its number is how many files changed\n"
         .ascii  "⌘W  or  ×\tClose the tab (a middle click on it does too)\n"
@@ -2244,6 +2351,8 @@ g_widths:               .space MAX_TABS * 8     // doubles, strip_layout
 g_help:                 .quad 0         // the ? button
 g_help_pop:             .quad 0
 g_attr_badge:           .quad 0
+g_remote_icon_on:       .quad 0         // a remote tab's icon (active / not)
+g_remote_icon_off:      .quad 0
 g_count_busy:           .quad 0         // a background count is running
 
         .subsections_via_symbols

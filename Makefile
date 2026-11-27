@@ -8,7 +8,7 @@
 #   make test       run the unit tests
 #   ./plumb DIR     open the git repository containing DIR
 
-SRCS = main.s tabs.s explorer.s update.s actions.s git.s diff.s ghlog.s syntax.s markdown.s buf.s
+SRCS = main.s tabs.s explorer.s remote.s update.s actions.s git.s diff.s ghlog.s syntax.s markdown.s buf.s
 INCS = macros.inc theme.inc
 LIBS = -framework Cocoa -framework CoreServices -lobjc
 # The Info.plist is also linked into the binary, so ./plumb has the app's

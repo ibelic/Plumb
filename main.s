@@ -259,7 +259,23 @@ Lm_arg:
         bl      Lm_value
         STORE   x0, _g_upd_test
         b       Lm_arg_next
-54:     mov     x0, x22                         // --exclude PATH (tests: uncheck it)
+54:     mov     x0, x22                         // --resolve-remote SPEC (self-test)
+        CSTR    x1, "--resolve-remote"
+        bl      _strcmp
+        cbnz    w0, 540f
+        bl      Lm_value
+        STORE   x0, g_resolve_test
+        b       Lm_arg_next
+540:    mov     x0, x22                         // --pick-test HOST[:FOLDER] OUT.png (remote.s)
+        CSTR    x1, "--pick-test"
+        bl      _strcmp
+        cbnz    w0, 541f
+        bl      Lm_value
+        STORE   x0, g_pk_test
+        bl      Lm_value
+        STORE   x0, g_pk_test_png
+        b       Lm_arg_next
+541:    mov     x0, x22                         // --exclude PATH (tests: uncheck it)
         CSTR    x1, "--exclude"
         bl      _strcmp
         cbnz    w0, 55f
@@ -398,6 +414,15 @@ Lm_arg_done:
         bl      _build_menu
         bl      _theme_init
         bl      _tab_state_init
+        LOAD    x9, g_resolve_test              // self-test: Open Remote's lookup
+        cbz     x9, Lm_noresolve
+        bl      _resolve_test
+Lm_noresolve:
+        LOAD    x9, g_pk_test                   // self-test: the Open Remote window
+        cbz     x9, Lm_nopick
+        bl      _remote_pick
+        b       5f
+Lm_nopick:
         LOAD    x9, _g_upd_test                 // self-test: no window, just the update
         cbz     x9, 0f
         bl      _upd_test_start
@@ -491,6 +516,10 @@ _make_controller:
         METHOD  "fileCheckAll:", _m_file_check_all, "v@:@"
         METHOD  "fileUncheckAll:", _m_file_uncheck_all, "v@:@"
         METHOD  "fileReveal:", _m_file_reveal, "v@:@"
+        METHOD  "openRemote:", _m_open_remote, "v@:@"
+        METHOD  "remotePoll:", _m_remote_poll, "v@:@"
+        METHOD  "remotePollBg:", _m_remote_poll_bg, "v@:@"
+        METHOD  "remotePolled:", _m_remote_polled, "v@:@"
         METHOD  "initRepo:", _m_init_repo, "v@:@"
         METHOD  "showExplorer:", _m_show_explorer, "v@:@"
         METHOD  "showSCM:", _m_show_scm, "v@:@"
@@ -585,6 +614,12 @@ _build_menu:
         mov     x2, x22
         SEL     x3, "newTab:"
         NSSTR   x4, "o"
+        MSG     "addItemWithTitle:action:keyEquivalent:"
+        USTR    "Open Remote…"                  // a folder on an ssh host
+        mov     x2, x0
+        mov     x0, x21
+        SEL     x3, "openRemote:"
+        NSSTR   x4, "O"
         MSG     "addItemWithTitle:action:keyEquivalent:"
         CLS     x0, NSMenuItem
         MSG     "separatorItem"
@@ -1040,7 +1075,19 @@ _resolve_folder:
         ENTER   1184                            // [sp] real path   [sp + 1024] struct stat
         mov     x19, x0
         mov     x20, x1
-        mov     x0, x19
+        mov     x0, x19                         // "ssh://…" (a remote tab, as saved):
+        bl      _is_remote_root                 // as it is, without asking the host
+        cbz     x0, 0f
+        mov     x0, x20
+        bl      _buf_clear
+        mov     x0, x20
+        mov     x1, x19
+        bl      _buf_puts
+        mov     x0, x20
+        bl      _buf_terminate
+        mov     x0, #0
+        LEAVE
+0:      mov     x0, x19
         mov     x1, x20
         bl      _git_toplevel
         cbnz    x0, 1f
@@ -1443,6 +1490,10 @@ _tab_set_norepo:
         eor     x2, x19, #1
         LOAD    x0, g_explorer
         bl      _ex_set_root
+        bl      _remote_gate                    // a remote host that hasn't answered
+        eor     x1, x0, #1                      // yet: the Explorer waits for it
+        LOAD    x0, g_explorer
+        bl      _ex_hold
         cbz     x19, 1f
         USTR    "This folder isn't a git repository yet."
         bl      _make_message
@@ -1528,7 +1579,10 @@ _m_init_repo:
         mov     x1, x20
         bl      _show_alert
         b       8f
-2:      mov     x0, sp                          // its root (git resolves symlinks)
+2:      bl      _git_root                       // a remote root stays as it is
+        bl      _is_remote_root
+        cbnz    x0, 3f
+        mov     x0, sp                          // its root (git resolves symlinks)
         bl      _buf_clear
         bl      _git_root
         mov     x1, sp
@@ -2362,6 +2416,8 @@ _refresh:
         ret
 1:      ENTER   32
         mov     x19, x0
+        bl      _remote_gate                    // a remote host that isn't reachable
+        cbz     x0, Lrf_out                     // (yet): remote_poll refreshes later
         LOAD    x9, g_norepo                    // no repository: just the Explorer
         cbz     x9, 2f
         LOAD    x0, g_explorer
@@ -2414,6 +2470,8 @@ Lrf_rest:
         bl      _show_selected
         LOAD    x0, g_explorer                  // new files, deleted ones, edits
         bl      _ex_refresh                     // made elsewhere
+        LEAVE
+Lrf_out:
         LEAVE
 
 // Commit needs changes, Push something to send (git_can_push). A branch
@@ -2784,7 +2842,10 @@ _show_selected:
         cbz     x9, 1f
         ret
 1:      ENTER   32
-        ZBUF    0
+        bl      _remote_gate                    // (not while the host is unreachable)
+        cbnz    x0, Lss_go
+        LEAVE
+Lss_go: ZBUF    0
         str     xzr, [sp, #24]                  // scroll-to-top flag
         LOAD    x0, g_table
         MSG     "selectedRow"
@@ -3047,7 +3108,13 @@ _md_attributed:
         ldp     x2, x3, [sp]
         MSG     "dataWithBytes:length:"
         mov     x20, x0
-        CLS     x0, NSURL
+        mov     x0, x19                         // a remote file ("ssh:/host/…") has
+        NSSTR   x2, "ssh:"                      // no local base: "/"
+        MSG     "hasPrefix:"
+        tst     w0, #0xff
+        b.eq    3f
+        NSSTR   x19, "/"
+3:      CLS     x0, NSURL
         mov     x2, x19
         MSG     "fileURLWithPath:"
         mov     x21, x0
@@ -3155,11 +3222,28 @@ _read_file:
 // i64 read_repo_file(const char *relpath, buf *out)
         .p2align 2
 _read_repo_file:
-        ENTER   32
+        ENTER   64                              // [sp] path   [sp + 32] argv
         ZBUF    0
         mov     x19, x0
         mov     x20, x1
+        bl      _git_root                       // on a remote host: cat it there
+        bl      _is_remote_root
+        cbz     x0, 1f
+        CSTR    x9, "cat"
+        str     x9, [sp, #32]
+        CSTR    x9, "--"
+        str     x9, [sp, #40]
+        str     x19, [sp, #48]
+        str     xzr, [sp, #56]
         bl      _git_root
+        add     x1, sp, #32
+        mov     x2, x20
+        mov     x3, #0
+        bl      _git_run_in
+        cmp     x0, #0
+        csetm   x19, ne                         // 0 ok, -1 error
+        b       2f
+1:      bl      _git_root
         mov     x1, x0
         mov     x0, sp
         bl      _buf_puts
@@ -3174,7 +3258,7 @@ _read_repo_file:
         mov     x1, x20
         bl      _read_file
         mov     x19, x0
-        mov     x0, sp
+2:      mov     x0, sp
         bl      _buf_free
         mov     x0, x19
         LEAVE
@@ -4363,7 +4447,12 @@ _m_file_open:
         .p2align 2
 _m_file_reveal:
         ENTER
-        bl      _menu_row
+        bl      _git_root                       // (not on a remote host)
+        bl      _is_remote_root
+        cbz     x0, 0f
+        bl      _NSBeep
+        b       9f
+0:      bl      _menu_row
         tbnz    x0, #63, 9f
         bl      _entry_path
         mov     x19, x0
@@ -4426,7 +4515,17 @@ _m_file_discard:
 2:      cmp     w20, #'A'
         b.ne    3f
         NSSTR   x2, "It's a new file: git forgets it, and it goes to the Trash."
-3:      mov     x0, x22
+3:      mov     x24, x2
+        cmp     w20, #'U'                       // a new file on a remote host has no
+        b.eq    4f                              // Trash to go to
+        cmp     w20, #'A'
+        b.ne    5f
+4:      bl      _git_root
+        bl      _is_remote_root
+        cbz     x0, 5f
+        NSSTR   x24, "It's a new file on the server: it's deleted for good."
+5:      mov     x2, x24
+        mov     x0, x22
         MSG     "setInformativeText:"
         mov     x0, x22
         NSSTR   x2, "Discard Changes"
@@ -4449,7 +4548,7 @@ _m_file_discard:
 // (a new file) trash it; says what happened in the status line
         .p2align 2
 _discard_file:
-        ENTER   32
+        ENTER   80                              // [sp] output   [sp + 32] argv
         mov     x19, x0
         mov     x20, x1
         ZBUF    0
@@ -4463,7 +4562,26 @@ _discard_file:
         cbnz    x0, Ldf_git
         cmp     x20, #'A'
         b.ne    3f
-2:      bl      _git_root                       // a new file: to the Trash
+2:      bl      _git_root                       // a new file on a remote host:
+        bl      _is_remote_root                 // deleted (no Trash there)
+        cbz     x0, 21f
+        mov     x0, x19
+        MSG     "fileSystemRepresentation"
+        str     x0, [sp, #56]
+        CSTR    x9, "rm"
+        str     x9, [sp, #32]
+        CSTR    x9, "-f"
+        str     x9, [sp, #40]
+        CSTR    x9, "--"
+        str     x9, [sp, #48]
+        str     xzr, [sp, #64]
+        add     x0, sp, #32
+        mov     x1, sp
+        mov     x2, #1
+        bl      _git_run
+        cbz     x0, 3f
+        b       Ldf_git
+21:     bl      _git_root                       // a new file: to the Trash
         bl      _nsstr_utf8
         mov     x2, x19
         MSG     "stringByAppendingPathComponent:"
@@ -4940,6 +5058,550 @@ _m_fetch_tick:
         bl      _fetch_auto
         LEAVE
 
+// ==================================================================== remote folders
+//
+// A tab's root can be "ssh://host/path" (File > Open Remote…): git.s then
+// runs every command there, through one shared ssh connection. Instead of
+// FSEvents, the active remote tab is checked every 3 seconds (15 while Plumb
+// is in the background): one ssh command prints a checksum of git's status,
+// HEAD, the upstream, the top folder and the open files, and only a change
+// refreshes the tab. Until a check gets an answer (and while the host can't
+// be reached) the tab doesn't run git on the main thread at all, so a dead
+// network never freezes Plumb; the checks go on and bring it back.
+
+// u64 remote_gate()      1: the active tab may run git now (a local one, a
+// test, or a remote host that answered the last check)
+        .p2align 2
+_remote_gate:
+        ENTER
+        bl      _git_root
+        bl      _is_remote_root
+        cbz     x0, 1f
+        bl      _is_test_mode
+        cbnz    x0, 1f
+        LOAD    x9, g_remote_ok
+        LOAD    x10, g_remote_down
+        bic     x0, x9, x10
+        and     x0, x0, #1
+        LEAVE
+1:      mov     x0, #1
+        LEAVE
+
+// remote_watch_start() / remote_watch_stop()      the active tab's checks
+        .p2align 2
+_remote_watch_start:
+        ENTER
+        bl      _remote_watch_stop
+        mov     x0, #0
+        bl      _remote_schedule
+        LEAVE
+
+        .p2align 2
+_remote_watch_stop:
+        ENTER
+        CLS     x0, NSObject
+        LOAD    x2, g_ctl
+        SEL     x3, "remotePoll:"
+        mov     x4, #0
+        MSG     "cancelPreviousPerformRequestsWithTarget:selector:object:"
+        LEAVE
+
+// remote_schedule(u64 seconds)      the next check (not in tests)
+        .p2align 2
+_remote_schedule:
+        ENTER
+        mov     x19, x0
+        bl      _is_test_mode
+        cbnz    x0, 9f
+        bl      _remote_watch_stop
+        ucvtf   d0, x19
+        LOAD    x0, g_ctl
+        SEL     x2, "remotePoll:"
+        mov     x3, #0
+        MSG     "performSelector:withObject:afterDelay:"
+9:      LEAVE
+
+// - remotePoll:      check the active remote tab (in the background)
+        .p2align 2
+_m_remote_poll:
+        ENTER   32
+        LOAD    x9, g_tab_root
+        cbz     x9, 9f
+        bl      _git_root
+        mov     x19, x0
+        bl      _is_remote_root
+        cbz     x0, 9f
+        LOAD    x9, g_rpoll_busy                // one still running (maybe another
+        cbz     x9, 1f                          // tab's): again in a second
+        mov     x0, #1
+        bl      _remote_schedule
+        b       9f
+1:      mov     x9, #1
+        STORE   x9, g_rpoll_busy
+        mov     x0, x19                         // [root, selected file, editor's file]
+        bl      _nsstr_utf8
+        str     x0, [sp]
+        LOAD    x0, g_sel_path
+        bl      _nsstr_utf8
+        str     x0, [sp, #8]
+        LOAD    x0, g_explorer
+        bl      _ex_file
+        cbnz    x0, 2f
+        NSSTR   x0, ""
+2:      str     x0, [sp, #16]
+        CLS     x0, NSArray
+        mov     x2, sp
+        mov     x3, #3
+        MSG     "arrayWithObjects:count:"
+        mov     x3, x0
+        LOAD    x0, g_ctl
+        SEL     x2, "remotePollBg:"
+        MSG     "performSelectorInBackground:withObject:"
+9:      LEAVE
+
+// - remotePollBg:      background: the check's ssh command -> remotePolled:
+// [root, status, output]
+        .p2align 2
+_m_remote_poll_bg:
+        ENTER   112                             // argv [sp]   output [sp + 64]   result [sp + 88]
+        mov     x19, x2
+        bl      _objc_autoreleasePoolPush
+        mov     x20, x0
+        ZBUF    64
+        mov     x0, x19
+        mov     x2, #0
+        MSG     "objectAtIndex:"
+        str     x0, [sp, #88]
+        MSG     "UTF8String"
+        mov     x21, x0
+        mov     x0, x19
+        mov     x2, #1
+        MSG     "objectAtIndex:"
+        MSG     "UTF8String"
+        mov     x22, x0
+        mov     x0, x19
+        mov     x2, #2
+        MSG     "objectAtIndex:"
+        MSG     "UTF8String"
+        mov     x23, x0
+        CSTR    x9, "sh"
+        str     x9, [sp]
+        CSTR    x9, "-c"
+        str     x9, [sp, #8]
+        ADDR    x9, Lremote_check
+        str     x9, [sp, #16]
+        CSTR    x9, "sh"
+        str     x9, [sp, #24]
+        str     x22, [sp, #32]
+        str     x23, [sp, #40]
+        str     xzr, [sp, #48]
+        mov     x0, x21
+        mov     x1, sp
+        add     x2, sp, #64
+        mov     x3, #1
+        bl      _git_run_in
+        mov     x2, x0
+        CLS     x0, NSNumber
+        MSG     "numberWithLongLong:"
+        str     x0, [sp, #96]
+        ldp     x0, x1, [sp, #64]
+        bl      _nsstr_bytes
+        str     x0, [sp, #104]
+        CLS     x0, NSArray
+        add     x2, sp, #88
+        mov     x3, #3
+        MSG     "arrayWithObjects:count:"
+        mov     x3, x0
+        LOAD    x0, g_ctl
+        SEL     x2, "remotePolled:"
+        mov     x4, #0
+        MSG     "performSelectorOnMainThread:withObject:waitUntilDone:"
+        add     x0, sp, #64
+        bl      _buf_free
+        mov     x0, x20
+        bl      _objc_autoreleasePoolPop
+        LEAVE
+
+// - remotePolled:      main thread: reachable? a repository? changed?
+        .p2align 2
+_m_remote_polled:
+        ENTER
+        mov     x19, x2
+        STORE   xzr, g_rpoll_busy
+        LOAD    x9, g_tab_root
+        cbz     x9, 9f
+        mov     x0, x19
+        mov     x2, #0
+        MSG     "objectAtIndex:"
+        mov     x20, x0
+        bl      _git_root
+        bl      _nsstr_utf8
+        mov     x2, x20
+        MSG     "isEqualToString:"
+        tst     w0, #0xff
+        b.eq    9f                              // another tab by now (it has its own)
+        mov     x0, x19
+        mov     x2, #1
+        MSG     "objectAtIndex:"
+        MSG     "longLongValue"
+        mov     x21, x0
+        mov     x0, x19
+        mov     x2, #2
+        MSG     "objectAtIndex:"
+        mov     x22, x0                         // the output
+        cbz     x21, Lrp_ok
+        LOAD    x9, g_remote_down               // can't reach it (or the folder's gone)
+        cbnz    x9, 1f
+        mov     x9, #1
+        STORE   x9, g_remote_down
+        LOAD    x0, g_explorer
+        mov     x1, #1
+        bl      _ex_hold
+        USTR    "Can't reach the server: retrying (hover for why)"
+        mov     x1, #COL_ERR
+        bl      _set_status
+        LOAD    x0, g_commit_btn                // nothing to do until it answers
+        mov     x2, #0
+        MSG     "setEnabled:"
+        LOAD    x0, g_push_btn
+        mov     x2, #0
+        MSG     "setEnabled:"
+        LOAD    x0, g_status_lbl
+        mov     x2, x22
+        MSG     "setToolTip:"
+        mov     x9, #-1                         // (redrawn when it's back)
+        STORE   x9, g_view_mode
+        USTR    "Can't reach the server. Plumb checks again every few seconds."
+        bl      _make_message
+        bl      _set_content
+1:      mov     x0, #10
+        bl      _remote_schedule
+        b       9f
+Lrp_ok:
+        mov     x0, x22                         // a repository there (git init, a
+        NSSTR   x2, "repo"                      // removed .git)?
+        MSG     "hasPrefix:"
+        and     x23, x0, #1
+        eor     x23, x23, #1                    // 1: not a repository
+        LOAD    x9, g_norepo
+        cmp     x9, x23
+        b.eq    2f
+        mov     x0, x23
+        bl      _tab_set_norepo
+        LOAD    x0, g_rfp                       // (refresh it all)
+        bl      _objc_release
+        STORE   xzr, g_rfp
+2:      LOAD    x9, g_remote_ok
+        LOAD    x10, g_remote_down
+        cbz     x9, 3f
+        cbz     x10, 4f
+3:      mov     x9, #1                          // answered (again)
+        STORE   x9, g_remote_ok
+        STORE   xzr, g_remote_down
+        LOAD    x0, g_explorer
+        mov     x1, #0
+        bl      _ex_hold
+        NSSTR   x0, ""
+        mov     x1, #COL_DIM
+        bl      _set_status
+        mov     x0, x22
+        bl      _remote_fp_store
+        mov     x0, #1
+        bl      _refresh
+        b       5f
+4:      LOAD    x0, g_rfp                       // changed since the last check?
+        mov     x2, x22
+        MSG     "isEqualToString:"
+        tst     w0, #0xff
+        b.ne    5f
+        mov     x0, x22
+        bl      _remote_fp_store
+        mov     x0, #0
+        bl      _refresh
+5:      LOAD    x0, g_app                       // the next check
+        MSG     "isActive"
+        tst     w0, #0xff
+        mov     x0, #3
+        mov     x9, #15
+        csel    x0, x0, x9, ne
+        bl      _remote_schedule
+9:      LEAVE
+
+// remote_fp_store(NSString *fingerprint)
+        .p2align 2
+_remote_fp_store:
+        ENTER
+        bl      _objc_retain
+        mov     x19, x0
+        LOAD    x0, g_rfp
+        bl      _objc_release
+        STORE   x19, g_rfp
+        LEAVE
+
+// - openRemote:      File > Open Remote… (⇧⌘O): pick a host and a folder
+// (remote.s), open a tab for it
+        .p2align 2
+_m_open_remote:
+        ENTER   32                              // [sp] remote_resolve's
+        LOAD    x9, g_busy
+        cbnz    x9, 8f
+        bl      _tabs_full
+        cbnz    x0, 8f
+        bl      _remote_pick
+        cbz     x0, 9f
+        mov     x19, x0                         // HOST:FOLDER
+        USTR    "Connecting…"
+        mov     x1, #COL_DIM
+        bl      _set_status
+        LOAD    x0, g_window
+        MSG     "displayIfNeeded"
+        mov     x0, x19
+        mov     x1, sp
+        bl      _remote_resolve
+        mov     x20, x0
+        NSSTR   x0, ""
+        mov     x1, #COL_DIM
+        bl      _set_status
+        cbz     x20, 2f
+        mov     x0, x20                         // found: its tab
+        MSG     "UTF8String"
+        ldr     x1, [sp]
+        bl      _tab_open_root
+        b       9f
+2:      USTR    "\n\nPlumb uses ssh without passwords: ssh HOST has to work in Terminal (a key in the agent or in ~/.ssh/config, and the host known from an earlier connection)."
+        mov     x2, x0
+        ldr     x0, [sp, #8]
+        MSG     "stringByAppendingString:"
+        mov     x20, x0
+        NSSTR   x0, "Couldn't open "
+        mov     x2, x19
+        MSG     "stringByAppendingString:"
+        mov     x1, x20
+        bl      _show_alert
+        b       9f
+8:      bl      _NSBeep
+9:      LEAVE
+
+// NSString *remote_resolve(NSString *spec, id out[2])     HOST:FOLDER (or
+// ssh://…) -> the root of its repository, or (not one) of the folder:
+// "ssh://HOST/abs/path"; out[0] = 1 if it isn't a repository. nil if that
+// failed: out[1] = what ssh or the shell said.
+        .globl  _remote_resolve
+        .p2align 2
+_remote_resolve:
+        ENTER   64                              // [sp] argv   [sp + 32] output
+        mov     x19, x0
+        mov     x28, x1
+        mov     x0, x19                         // "ssh://…" as it is
+        NSSTR   x2, "ssh://"
+        MSG     "hasPrefix:"
+        tst     w0, #0xff
+        b.eq    2f
+        mov     x20, x19                        // the root to try
+        mov     x0, x19                         // its "ssh://host" part: up to the
+        MSG     "length"                        // first "/" after "ssh://"
+        sub     x5, x0, #6
+        mov     x4, #6
+        mov     x0, x19
+        NSSTR   x2, "/"
+        mov     x3, #2                          // NSLiteralSearch, in (6, length - 6)
+        MSG     "rangeOfString:options:range:"
+        mov     x9, #0x7fffffffffffffff
+        cmp     x0, x9
+        b.ne    11f
+        mov     x0, x19
+        MSG     "length"
+11:     mov     x2, x0
+        mov     x0, x19
+        MSG     "substringToIndex:"
+        mov     x21, x0
+        b       4f
+2:      mov     x0, x19                         // HOST:FOLDER
+        NSSTR   x2, ":"
+        MSG     "rangeOfString:"
+        mov     x22, x0
+        mov     x9, #0x7fffffffffffffff
+        mov     x21, x19                        // (no colon: the home folder)
+        NSSTR   x23, ""
+        cmp     x22, x9
+        b.eq    3f
+        mov     x0, x19
+        mov     x2, x22
+        MSG     "substringToIndex:"
+        mov     x21, x0
+        mov     x0, x19
+        add     x2, x22, #1
+        MSG     "substringFromIndex:"
+        mov     x23, x0
+3:      NSSTR   x0, "ssh://"
+        mov     x2, x21
+        MSG     "stringByAppendingString:"
+        mov     x21, x0                         // "ssh://HOST"
+        mov     x0, x23
+        MSG     "length"
+        cbnz    x0, 31f
+        NSSTR   x23, "~"
+31:     mov     x0, x23                         // "~/x" -> "/~/x", "x" -> "/~/x"
+        NSSTR   x2, "/"
+        MSG     "hasPrefix:"
+        tst     w0, #0xff
+        b.ne    33f
+        mov     x0, x23
+        NSSTR   x2, "~"
+        MSG     "hasPrefix:"
+        tst     w0, #0xff
+        NSSTR   x0, "/~/"
+        b.eq    32f
+        NSSTR   x0, "/"
+32:     mov     x2, x23
+        MSG     "stringByAppendingString:"
+        mov     x23, x0
+33:     mov     x0, x21
+        mov     x2, x23
+        MSG     "stringByAppendingString:"
+        mov     x20, x0
+4:      CSTR    x9, "sh"                        // where is it, is it a repository?
+        str     x9, [sp]
+        CSTR    x9, "-c"
+        str     x9, [sp, #8]
+        ADDR    x9, Lremote_where
+        str     x9, [sp, #16]
+        str     xzr, [sp, #24]
+        stp     xzr, xzr, [sp, #32]
+        str     xzr, [sp, #48]
+        mov     x0, x20
+        MSG     "UTF8String"
+        mov     x1, sp
+        add     x2, sp, #32
+        mov     x3, #1
+        bl      _git_run_in
+        mov     x22, x0
+        ldp     x0, x1, [sp, #32]
+        bl      _nsstr_bytes
+        mov     x23, x0                         // what it said
+        add     x0, sp, #32
+        bl      _buf_free
+        CLS     x0, NSCharacterSet
+        MSG     "whitespaceAndNewlineCharacterSet"
+        mov     x2, x0
+        mov     x0, x23
+        MSG     "stringByTrimmingCharactersInSet:"
+        str     x0, [x28, #8]
+        cbnz    x22, 8f
+        mov     x0, x23
+        NSSTR   x1, "PLUMB-TOP "
+        bl      _marker_value
+        mov     x24, #0                         // a repository
+        cbnz    x0, 5f
+        mov     x24, #1                         // just a folder
+        mov     x0, x23
+        NSSTR   x1, "PLUMB-DIR "
+        bl      _marker_value
+        cbz     x0, 8f
+5:      str     x24, [x28]
+        mov     x2, x0
+        mov     x0, x21
+        MSG     "stringByAppendingString:"
+        LEAVE
+8:      mov     x0, #0
+        LEAVE
+
+// resolve_test()      --resolve-remote SPEC: print what remote_resolve says, exit
+        .p2align 2
+_resolve_test:
+        ENTER   16
+        LOAD    x0, g_resolve_test
+        bl      _nsstr_utf8
+        mov     x1, sp
+        bl      _remote_resolve
+        cbz     x0, 1f
+        MSG     "UTF8String"
+        bl      _puts
+        CSTR    x0, "repository"
+        ldr     x9, [sp]
+        cbz     x9, 2f
+        CSTR    x0, "not a repository"
+        b       2f
+1:      CSTR    x0, "failed:"
+        bl      _puts
+        ldr     x0, [sp, #8]
+        MSG     "UTF8String"
+2:      bl      _puts
+        mov     w0, #0
+        bl      _exit
+
+// NSString *marker_value(NSString *text, NSString *marker)      the rest of the
+// line after marker, or nil
+        .p2align 2
+_marker_value:
+        ENTER
+        mov     x19, x0
+        mov     x20, x1
+        mov     x2, x20
+        MSG     "rangeOfString:"
+        mov     x9, #0x7fffffffffffffff
+        cmp     x0, x9
+        b.eq    8f
+        add     x2, x0, x1
+        mov     x0, x19
+        MSG     "substringFromIndex:"
+        mov     x19, x0
+        NSSTR   x2, "\n"
+        MSG     "rangeOfString:"
+        mov     x9, #0x7fffffffffffffff
+        cmp     x0, x9
+        b.eq    1f
+        mov     x2, x0
+        mov     x0, x19
+        MSG     "substringToIndex:"
+        mov     x19, x0
+1:      mov     x0, x19
+        MSG     "length"
+        cbz     x0, 8f
+        mov     x0, x19
+        LEAVE
+8:      mov     x0, #0
+        LEAVE
+
+// NSString *remote_title(const char *root, NSString *name)      "name · host"
+        .globl  _remote_title
+        .p2align 2
+_remote_title:
+        ENTER
+        mov     x19, x0
+        mov     x20, x1
+        add     x0, x19, #6                     // host: after "ssh://" and any "user@",
+        mov     x21, x0                         // up to ":port" or "/"
+1:      ldrb    w9, [x0]
+        cbz     w9, 3f
+        cmp     w9, #'/'
+        b.eq    3f
+        cmp     w9, #'@'
+        b.ne    2f
+        add     x21, x0, #1
+2:      add     x0, x0, #1
+        b       1b
+3:      mov     x22, x21
+4:      ldrb    w9, [x22]
+        cbz     w9, 5f
+        cmp     w9, #'/'
+        b.eq    5f
+        cmp     w9, #':'
+        b.eq    5f
+        add     x22, x22, #1
+        b       4b
+5:      mov     x0, x21
+        sub     x1, x22, x21
+        bl      _nsstr_bytes
+        mov     x21, x0
+        USTR    " · "
+        mov     x2, x0
+        mov     x0, x20
+        MSG     "stringByAppendingString:"
+        mov     x2, x21
+        MSG     "stringByAppendingString:"
+        LEAVE
+
 // ==================================================================== watching
 
 // FSEvents on the repository folder (including .git, so commits, checkouts
@@ -4948,7 +5610,12 @@ _m_fetch_tick:
         .p2align 2
 _start_watch:
         ENTER
-        bl      _git_root
+        bl      _git_root                       // a remote folder: polled (remote_poll)
+        bl      _is_remote_root
+        cbz     x0, 0f
+        bl      _remote_watch_start
+        LEAVE
+0:      bl      _git_root
         bl      _nsstr_utf8
         mov     x2, x0
         CLS     x0, NSArray
@@ -4976,6 +5643,7 @@ _start_watch:
         .p2align 2
 _stop_watch:
         ENTER
+        bl      _remote_watch_stop
         LOAD    x19, g_fs_stream
         cbz     x19, 1f
         STORE   xzr, g_fs_stream
@@ -5051,6 +5719,8 @@ _is_test_mode:
         LOAD    x9, g_watchlog
         orr     x0, x0, x9
         LOAD    x9, _g_upd_test
+        orr     x0, x0, x9
+        LOAD    x9, g_pk_test
         orr     x0, x0, x9
         ret
 
@@ -5627,6 +6297,11 @@ g_snap_switch:          .quad 0         // --switch BRANCH
 g_snap_newbranch:       .quad 0         // --new-branch NAME
 g_snap_discard:         .quad 0         // --discard PATH
 g_snap_fetch:           .quad 0         // --fetch
+g_remote_ok:            .quad 0         // the remote host answered (this tab)
+g_remote_down:          .quad 0         //   and doesn't any more
+g_rfp:                  .quad 0         // NSString: the last check's output
+g_rpoll_busy:           .quad 0         // a check is running (any tab)
+g_resolve_test:         .quad 0         // --resolve-remote SPEC
 Lzero:                  .quad 0
 
 // Per tab (tabs.s swaps these). Views are per tab too: each tab has its own
@@ -5680,7 +6355,25 @@ Ltab_vars:
         .quad   g_checks, 8
         .quad   g_excluded, 8
         .quad   g_fetch_last, 8
+        .quad   g_remote_ok, 8
+        .quad   g_remote_down, 8
+        .quad   g_rfp, 8
 Ltab_vars_end:
+
+        .section __TEXT,__const
+// The check of a remote tab (remotePollBg:): a repository?, then checksums
+// of git's state, the top folder and the files shown ($1, $2)
+Lremote_check:
+        .ascii  "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo repo; else echo norepo; fi\n"
+        .ascii  "{ git status --porcelain=v1 -z -uall --no-renames; git rev-parse HEAD @{u}; git branch --show-current; } 2>/dev/null | cksum\n"
+        .ascii  "ls -la 2>/dev/null | cksum\n"
+        .ascii  "for f in \"$@\"; do [ -n \"$f\" ] && { cksum < \"$f\" 2>/dev/null || echo -; }; done\n"
+        .asciz  "exit 0\n"
+// Open Remote…: the folder's real path, and its repository's top folder
+Lremote_where:
+        .ascii  "printf 'PLUMB-DIR %s\\n' \"$(pwd -P)\"\n"
+        .ascii  "t=$(git rev-parse --show-toplevel 2>/dev/null) && printf 'PLUMB-TOP %s\\n' \"$t\"\n"
+        .asciz  "exit 0\n"
 
         .section __DATA,__objc_imageinfo,regular,no_dead_strip
 L_OBJC_IMAGE_INFO:

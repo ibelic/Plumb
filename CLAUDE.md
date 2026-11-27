@@ -29,3 +29,15 @@ Claude manages versions and releases; the user commits and pushes.
   Info.plist, or installed copies stop updating. Test the updater with
   `--update-test` (README, "Good to know") before changing it.
 - Built files (`plumb`, `Plumb.app`, `dist/`) are in `.gitignore`, not in git.
+
+## Testing remote folders
+
+Remote tabs (`ssh://host/path`) are tested against a private sshd on this Mac,
+never the user's servers: a throwaway host key and client key in a scratch
+folder, `/usr/sbin/sshd -f CONFIG` with `Port 2222`, `ListenAddress
+127.0.0.1`, `AuthorizedKeysFile` pointing at the client key, `UsePAM no`; an
+ssh config with `Host plumbtest` for it; and an `ssh` wrapper first in PATH
+that runs `/usr/bin/ssh -F that-config "$@"`. Then the self-test flags work on
+`ssh://plumbtest/abs/path` roots (`--resolve-remote plumbtest:PATH` for Open
+Remote's lookup). Stop that sshd and the shared connections
+(`ssh -O exit plumbtest`) afterwards.

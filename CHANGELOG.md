@@ -2,6 +2,14 @@
 
 Each version's section is the text of its GitHub release.
 
+## 0.5.0 — 2026-11-27
+
+- **Remote folders over SSH**: File → **Open Remote…** (⇧⌘O). Pick a host from your `~/.ssh/config` (or type `user@host`), browse its folders like a local folder (double-click goes in, `..` goes up, git repositories are marked) and open one.
+- A remote folder works like a local one: changes, diffs, commit, pull / push / sync, branches, the Explorer and editor, Markdown preview, GitHub Actions. Git and file operations run on the host through one shared ssh connection; nothing is installed there.
+- Plumb checks a remote folder every few seconds and refreshes when something changed. If the host can't be reached, the tab says so and keeps trying, without freezing Plumb.
+- Remote tabs show a server icon and the host's name, and come back with the session.
+- ssh has to work without a password (a key in the agent or `~/.ssh/config`), as it does in Terminal.
+
 ## 0.4.0 — 2026-11-26
 
 - **Pull, Push and Sync**, with how many commits each way: the button next to Commit says **↑ Push 2**, **↓ Pull 3** or **⇅ Sync ↓3 ↑2**. Pull keeps your uncommitted changes. Plumb fetches in the background (when a tab is shown, when it comes to the front, every 3 minutes), so the counts stay current. Repository menu: Pull ⇧⌘P, Push ⌘P, Fetch ⇧⌘T.
