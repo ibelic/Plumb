@@ -331,6 +331,7 @@ Lm_value:                                       // x0 = next argv entry (or 0)
         ldr     x0, [x20, x21, lsl #3]
 1:      ret
 Lm_arg_done:
+        bl      _ssh_init                       // this Plumb's ssh sockets (git.s)
 
         // every git we start: never take optional locks (we poll often),
         // never prompt on a terminal, treat paths literally

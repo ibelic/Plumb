@@ -39,5 +39,9 @@ folder, `/usr/sbin/sshd -f CONFIG` with `Port 2222`, `ListenAddress
 ssh config with `Host plumbtest` for it; and an `ssh` wrapper first in PATH
 that runs `/usr/bin/ssh -F that-config "$@"`. Then the self-test flags work on
 `ssh://plumbtest/abs/path` roots (`--resolve-remote plumbtest:PATH` for Open
-Remote's lookup). Stop that sshd and the shared connections
-(`ssh -O exit plumbtest`) afterwards.
+Remote's lookup). Each Plumb process shares one ssh connection per host
+through `/tmp/plumb-<pid>-<hash>` and closes its own at exit (atexit, so the
+self-tests too); a killed run's goes after a minute, or with `ssh -o
+ControlPath=/tmp/plumb-<pid>-<hash> -O exit plumbtest`. Leave other
+`/tmp/plumb-*` sockets alone (the user's running Plumb). Stop that sshd
+afterwards.

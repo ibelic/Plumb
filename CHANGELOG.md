@@ -2,6 +2,10 @@
 
 Each version's section is the text of its GitHub release.
 
+## 0.5.1 — 2026-11-27
+
+- Quitting Plumb now also closes its ssh connections to remote hosts. Before, the shared connection stayed open in the background for 10 minutes after Plumb quit. A connection left behind by a crash or force quit closes itself after a minute.
+
 ## 0.5.0 — 2026-11-27
 
 - **Remote folders over SSH**: File → **Open Remote…** (⇧⌘O). Pick a host from your `~/.ssh/config` (or type `user@host`), browse its folders like a local folder (double-click goes in, `..` goes up, git repositories are marked) and open one.

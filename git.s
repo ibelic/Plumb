@@ -199,8 +199,9 @@ _git_run:
 // --------------------------------------------------------------------
 // Remote folders: a root "ssh://[user@]host[:port]/path" ("/~/path": in the
 // home folder) is on that host. Commands run there through ssh, in one
-// shared connection (ControlMaster, kept 10 minutes after the last command)
-// that never prompts (BatchMode: keys from the agent or ~/.ssh/config) and
+// shared connection (ControlMaster, kept a minute after the last command,
+// closed when Plumb quits; its socket is /tmp/plumb-<pid>-<hash>) that never
+// prompts (BatchMode: keys from the agent or ~/.ssh/config) and
 // gives up quickly on a dead network. gh runs here instead, for the GitHub
 // repository of the remote's origin (gh -R OWNER/NAME).
 
@@ -327,11 +328,13 @@ _ssh_run:
         ARG     2, "-o"
         ARG     3, "BatchMode=yes"
         ARG     4, "-o"
-        ARG     5, "ControlMaster=auto"
+        bl      _ssh_master
+        ARGR    5, x0
         ARG     6, "-o"
-        ARG     7, "ControlPath=/tmp/plumb-%C"
+        bl      _ssh_ctlpath
+        ARGR    7, x0
         ARG     8, "-o"
-        ARG     9, "ControlPersist=600"
+        ARG     9, "ControlPersist=60"
         ARG     10, "-o"
         ARG     11, "ConnectTimeout=8"
         ARG     12, "-o"
@@ -400,6 +403,131 @@ Lsr_done:
         bl      _free
         mov     x0, x26
         LEAVE
+
+// ssh_init()      (at launch) this Plumb's ssh sockets: /tmp/plumb-<pid>-<hash>,
+// so it closes its own at quit and never another Plumb's
+        .globl  _ssh_init
+        .p2align 2
+_ssh_init:
+        ENTER   32
+        stp     xzr, xzr, [sp]
+        str     xzr, [sp, #16]
+        mov     x0, sp
+        CSTR    x1, "plumb-"
+        bl      _buf_puts
+        bl      _getpid
+        mov     x1, x0
+        mov     x0, sp
+        bl      _buf_put_dec
+        mov     x0, sp
+        mov     w1, #'-'
+        bl      _buf_putc
+        mov     x0, sp
+        bl      _buf_terminate
+        bl      _strdup
+        STORE   x0, g_ssh_prefix                // "plumb-<pid>-"
+        mov     x0, sp
+        bl      _buf_clear
+        mov     x0, sp
+        CSTR    x1, "ControlPath=/tmp/"
+        bl      _buf_puts
+        mov     x0, sp
+        LOAD    x1, g_ssh_prefix
+        bl      _buf_puts
+        mov     x0, sp
+        CSTR    x1, "%C"
+        bl      _buf_puts
+        mov     x0, sp
+        bl      _buf_terminate
+        bl      _strdup
+        STORE   x0, g_ssh_ctlpath
+        mov     x0, sp
+        bl      _buf_free
+        adrp    x0, _ssh_close_all@PAGE         // however Plumb ends (Quit too:
+        add     x0, x0, _ssh_close_all@PAGEOFF  // terminate: calls exit)
+        bl      _atexit
+        LEAVE
+
+// const char *ssh_ctlpath()      "ControlPath=/tmp/plumb-<pid>-%C"
+        .p2align 2
+_ssh_ctlpath:
+        LOAD    x0, g_ssh_ctlpath
+        ret
+
+// const char *ssh_master()      "ControlMaster=auto"; "=no" once Plumb is
+// quitting, so a command still running then doesn't start a new connection
+        .p2align 2
+_ssh_master:
+        LOAD    x9, g_ssh_closing
+        cbnz    x9, 1f
+        CSTR    x0, "ControlMaster=auto"
+        ret
+1:      CSTR    x0, "ControlMaster=no"
+        ret
+
+// ssh_close_all()      at exit (atexit): end the shared ssh connections,
+// which would otherwise stay a minute (ControlPersist): ssh -O exit on each
+// of this Plumb's sockets (any host: the open tabs', closed ones', the Open
+// Remote window's), and no new ones from now on
+        .p2align 2
+_ssh_close_all:
+        ENTER   96                              // argv [sp]   output [sp + 72]
+        mov     x9, #1
+        STORE   x9, g_ssh_closing
+        LOAD    x9, g_ssh_prefix
+        cbz     x9, 9f
+        bl      _objc_autoreleasePoolPush
+        mov     x24, x0
+        CLS     x0, NSFileManager
+        MSG     "defaultManager"
+        NSSTR   x2, "/tmp"
+        mov     x3, #0
+        MSG     "contentsOfDirectoryAtPath:error:"
+        mov     x19, x0
+        MSG     "count"
+        mov     x20, x0
+        mov     x21, #0
+1:      cmp     x21, x20
+        b.hs    8f
+        mov     x0, x19
+        mov     x2, x21
+        MSG     "objectAtIndex:"
+        add     x21, x21, #1
+        mov     x22, x0                         // "plumb-<our pid>-<hash>"
+        LOAD    x0, g_ssh_prefix
+        bl      _nsstr_utf8
+        mov     x2, x0
+        mov     x0, x22
+        MSG     "hasPrefix:"
+        tst     w0, #0xff
+        b.eq    1b
+        NSSTR   x0, "ControlPath=/tmp/"
+        mov     x2, x22
+        MSG     "stringByAppendingString:"
+        MSG     "UTF8String"
+        mov     x23, x0
+        ARG     0, "ssh"
+        ARG     1, "-o"
+        ARG     2, "BatchMode=yes"
+        ARG     3, "-o"
+        ARGR    4, x23
+        ARG     5, "-O"
+        ARG     6, "exit"
+        ARG     7, "plumb"                      // (any name: the socket is given)
+        ARGEND  8
+        stp     xzr, xzr, [sp, #72]
+        str     xzr, [sp, #88]
+        mov     x0, #0
+        mov     x1, sp
+        add     x2, sp, #72
+        mov     x3, #0
+        bl      _git_run_in
+        add     x0, sp, #72
+        bl      _buf_free
+        b       1b
+8:      mov     x0, x24
+        bl      _objc_autoreleasePoolPop
+9:      LEAVE
 
 // char *gh_repo_of_url(char *url)      "OWNER/NAME" of a GitHub remote URL
 // (git@github.com:o/n.git, https://github.com/o/n, ssh://git@github.com/o/n.git),
@@ -1420,5 +1548,8 @@ Lsm_end:
         .p2align 3
         .globl  _g_git_root
 _g_git_root:    .quad 0
+g_ssh_prefix:   .quad 0                 // "plumb-<pid>-" (ssh_init)
+g_ssh_ctlpath:  .quad 0                 // "ControlPath=/tmp/plumb-<pid>-%C"
+g_ssh_closing:  .quad 0                 // quitting: no new shared connections
 
         .subsections_via_symbols
